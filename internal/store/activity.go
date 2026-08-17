@@ -28,6 +28,7 @@ type TokenMetrics struct {
 	// TokensPerSecond is the decode rate: OutputTokens per second of
 	// generation, prefill time excluded.
 	TokensPerSecond float64 `json:"tokens_per_second"`
+	SpeedApprox     bool    `json:"speed_approx"`
 }
 
 // ActivityLogEntry represents parsed token statistics from llama-server logs.
