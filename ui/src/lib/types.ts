@@ -51,6 +51,7 @@ export interface Model {
   strategy?: string;
   targets?: string[];
   spillover?: number;
+  vram_mb?: number;
   noEvict?: boolean;
 }
 
@@ -81,6 +82,7 @@ export interface TokenMetrics {
   cache_restore_ms: number;
   prompt_per_second: number;
   tokens_per_second: number;
+  speed_approx?: boolean;
 }
 
 export interface ActivityLogEntry {
@@ -209,6 +211,16 @@ export interface PerformanceResponse {
   series: PerfSeries[];
   /** monitors paused until a model is loaded (unless disableIdlePause) */
   waitingForModel?: string[];
+  /** per-process GPU VRAM (nvidia-smi compute-apps); only when reported */
+  gpu_proc_stats?: GpuProcStat[];
+}
+
+/** One process's GPU memory usage, aggregated by PID across GPUs. */
+export interface GpuProcStat {
+  timestamp: string;
+  pid: number;
+  mem_used_mb: number;
+  process_name: string;
 }
 
 export interface APIEventEnvelope {

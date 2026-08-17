@@ -46,12 +46,14 @@ type Server struct {
 
 	logs *logmon.Group
 
-	perf     perfSource
-	inflight *inflightTracker
-	metrics  *metricsMonitor
-	store    store.Store
-	build    BuildInfo
-	hardware *hw.HardwareSnapshot
+	perf      perfSource
+	procStats *perf.ProcessStats
+	inflight  *inflightTracker
+	metrics   *metricsMonitor
+	store     store.Store
+	build     BuildInfo
+	hardware  *hw.HardwareSnapshot
+	vramCache dockerPIDCache
 
 	// reference is llama-swap's own embedded documentation, served to the
 	// Playground's agentic chat and to external MCP clients through /api/mcp.
@@ -271,7 +273,7 @@ type BuildInfo struct {
 //
 // pause is shared across reloads too, so a reload keeps inference paused; nil
 // starts a fresh, unpaused state.
-func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st store.Store, build BuildInfo, hardware *hw.HardwareSnapshot, refs *docagent.Docs, code *sourcecode.Provider, pause *PauseState) (*Server, error) {
+func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, procStats *perf.ProcessStats, st store.Store, build BuildInfo, hardware *hw.HardwareSnapshot, refs *docagent.Docs, code *sourcecode.Provider, pause *PauseState) (*Server, error) {
 	authHooks, err := auth.NewHooks(cfg.EffectiveAuth(), logs.ProxyLogs)
 	if err != nil {
 		return nil, fmt.Errorf("building auth hooks: %w", err)
@@ -338,6 +340,7 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st sto
 	if perfCtl != nil {
 		s.perf = perfCtl
 	}
+	s.procStats = procStats
 	s.capcompat = capcompat.New(st.Cache(), logs.ProxyLogs)
 	peer.StartCatalog(st.Cache(), func(peerID string) {
 		event.Emit(swaputil.PeerCatalogChangedEvent{PeerID: peerID})

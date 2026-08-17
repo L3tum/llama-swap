@@ -354,6 +354,7 @@ func (mp *metricsMonitor) record(modelID string, task hint.Task, r *http.Request
 	if u, err := usage.Extract(upstream, r.URL.Path, recorder.Header().Get("Content-Type"), body, recorder.StartTime()); err != nil {
 		mp.logger.Warnf("metrics: %v, path=%s, recording minimal metrics", err, r.URL.Path)
 	} else if u.Found {
+		approximateSpeed(&u.Tokens, u.DurationMs)
 		tm.Tokens = u.Tokens
 		tm.DurationMs = u.DurationMs
 	}
@@ -366,6 +367,27 @@ func (mp *metricsMonitor) record(modelID string, task hint.Task, r *http.Request
 	tm = stored
 	tm.HasCapture = mp.storeCapture(tm, r, recorder, cf, reqBody, reqHeaders, body)
 	mp.emitMetric(tm)
+}
+
+// approximateSpeed fills rates the upstream did not report from the response
+// duration and sets SpeedApprox so the UI can flag them as approximations.
+// It only runs when the decode rate is unknown, the response took measurable
+// time, and an input count exists to derive the rates from.
+func approximateSpeed(tokens *store.TokenMetrics, durationMs int) {
+	if durationMs <= 0 || tokens.TokensPerSecond >= 0 || tokens.InputTokens <= 0 {
+		return
+	}
+	seconds := float64(durationMs) / 1000.0
+	approx := false
+	if tokens.PromptPerSecond < 0 {
+		tokens.PromptPerSecond = float64(tokens.InputTokens) / seconds
+		approx = true
+	}
+	if tokens.OutputTokens > 0 {
+		tokens.TokensPerSecond = float64(tokens.OutputTokens) / seconds
+		approx = true
+	}
+	tokens.SpeedApprox = approx
 }
 
 // storeCapture assembles a ReqRespCapture for the stored activity row tm,

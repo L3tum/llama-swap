@@ -274,6 +274,15 @@ func main() {
 	perfMon.Start()
 	defer perf.WatchProcesses(perfMon)()
 
+	// procStats polls per-process GPU VRAM (nvidia-smi compute-apps) so the
+	// server can attribute VRAM to model processes. Like perfMon it
+	// outlives config reloads; it runs only while performance monitoring is
+	// enabled.
+	procStats := perf.NewProcessStats(cfg.Performance)
+	if !cfg.Performance.Disabled {
+		procStats.Start()
+	}
+
 	buildInfo := server.BuildInfo{Version: version, Commit: commit, Date: date}
 
 	// Indexed once and shared by every Server instance, including the ones a
@@ -299,7 +308,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	initialSrv, err := server.New(cfg, logs, perfMon, initialStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode, pauseState)
+	initialSrv, err := server.New(cfg, logs, perfMon, procStats, initialStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode, pauseState)
 	if err != nil {
 		slog.Error("failed to create server", "error", err)
 		initialStore.Close()
@@ -407,7 +416,7 @@ func main() {
 			}
 		}
 
-		newSrv, err := server.New(newCfg, logs, perfMon, newStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode, pauseState)
+		newSrv, err := server.New(newCfg, logs, perfMon, procStats, newStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode, pauseState)
 		if err != nil {
 			proxyLog.Warnf("failed to build new server during reload: %v", err)
 			if storeChanged {
@@ -434,6 +443,7 @@ func main() {
 
 		applyLogSettings(newCfg)
 		perfMon.UpdateConfig(newCfg.Performance)
+		procStats.UpdateConfig(newCfg.Performance)
 
 		if err := old.Shutdown(shutdownTimeout); err != nil {
 			proxyLog.Warnf("error shutting down old server during reload: %v", err)
@@ -576,6 +586,7 @@ func main() {
 				}
 
 				perfMon.Stop()
+				procStats.Stop()
 				if err := st.Close(); err != nil {
 					proxyLog.Warnf("store shutdown error: %v", err)
 				}

@@ -84,9 +84,10 @@ func (r *activityRepository) Insert(ctx context.Context, entry store.ActivityLog
 		INSERT INTO activity (
 			ts_created, src, model_id, req_path, resp_content_type, resp_status_code,
 			cache_tokens, draft_tokens, draft_acc_tokens, draft_rounds, input_tokens, output_tokens,
-			prompt_ms, decode_ms, queue_ms, cache_restore_ms, prompt_per_second, tokens_per_second, duration_ms, error_msg, metadata_json,
+			prompt_ms, decode_ms, queue_ms, cache_restore_ms, prompt_per_second, tokens_per_second, speed_approx, duration_ms, error_msg, metadata_json,
 			task, route, peer_id, reasoning_tokens, capture_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+
 		entry.Timestamp.Unix(),
 		entry.Src,
 		entry.Model,
@@ -105,6 +106,7 @@ func (r *activityRepository) Insert(ctx context.Context, entry store.ActivityLog
 		entry.Tokens.CacheRestoreMs,
 		entry.Tokens.PromptPerSecond,
 		entry.Tokens.TokensPerSecond,
+		entry.Tokens.SpeedApprox,
 		entry.DurationMs,
 		entry.ErrorMsg,
 		metadataJSON,
@@ -139,7 +141,8 @@ func (r *activityRepository) List(ctx context.Context, query store.ActivityQuery
 		SELECT
 			id, ts_created, src, model_id, req_path, resp_content_type, resp_status_code,
 			cache_tokens, draft_tokens, draft_acc_tokens, draft_rounds, input_tokens, output_tokens,
-			prompt_ms, decode_ms, queue_ms, cache_restore_ms, prompt_per_second, tokens_per_second, duration_ms, error_msg, metadata_json,
+			prompt_ms, decode_ms, queue_ms, cache_restore_ms, prompt_per_second, tokens_per_second, speed_approx, duration_ms, error_msg, metadata_json,
+
 			task, route, peer_id, reasoning_tokens, capture_id
 		FROM activity`+where+activityOrderBy(query)+`
 		LIMIT ? OFFSET ?`,
@@ -532,6 +535,7 @@ func scanActivity(scanner activityScanner) (store.ActivityLogEntry, error) {
 		&entry.Tokens.CacheRestoreMs,
 		&entry.Tokens.PromptPerSecond,
 		&entry.Tokens.TokensPerSecond,
+		&entry.Tokens.SpeedApprox,
 		&entry.DurationMs,
 		&entry.ErrorMsg,
 		&metadataJSON,
