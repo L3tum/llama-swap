@@ -76,6 +76,9 @@ func (s *Server) handleAPIPerformance(w http.ResponseWriter, r *http.Request) {
 	resp := perfSeriesResponse(history, after)
 	resp.Now = time.Now().UnixMilli()
 	resp.WaitingForModel = waitingForModel(s.perf)
+	if s.procStats != nil {
+		resp.GpuProcStats = s.procStats.Latest()
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
@@ -91,6 +94,9 @@ type apiPerformance struct {
 	// (the default unless disableIdlePause), so the page can say why GPU
 	// stats are missing.
 	WaitingForModel []string `json:"waitingForModel"`
+	// GpuProcStats is the latest per-process GPU VRAM snapshot (fork
+	// extension); empty when nvidia-smi reports no compute apps.
+	GpuProcStats []perf.GpuProcStat `json:"gpu_proc_stats"`
 }
 
 // waitingForModel returns the monitors that require an active model and

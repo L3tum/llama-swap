@@ -90,4 +90,8 @@ type LocalRouter interface {
 	// process. While it returns an error no model starts, and the requests
 	// that needed one get that error.
 	SetStartGate(gate func() error)
+
+	// GetProcess returns the process for the named model, or nil when the
+	// model is not known to this router.
+	GetProcess(modelID string) process.Process
 }

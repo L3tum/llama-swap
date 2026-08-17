@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { fetchPerformance } from "../stores/api";
   import { persistentStore } from "../stores/persistent";
-  import type { PerfDevice } from "../lib/types";
+  import type { PerfDevice, GpuProcStat } from "../lib/types";
   import {
     type Points,
     type PerfStore,
@@ -48,6 +48,8 @@
   let disabled = $state(false);
   // monitors paused until a model loads (unless disableIdlePause)
   let waitingForModel = $state<string[]>([]);
+  // fork extension: latest per-process GPU VRAM snapshot
+  let gpuProcData = $state<GpuProcStat[]>([]);
   let paused = $state(false);
   // server clock minus browser clock, so the window ends at the server's now
   let clockOffset = 0;
@@ -69,6 +71,7 @@
     clockOffset = resp.now - Date.now();
     to = resp.now;
     store = mergeResponse(store, resp, resp.now - KEEP_MS);
+    gpuProcData = resp.gpu_proc_stats ?? [];
     loaded = true;
   }
 
@@ -451,6 +454,35 @@
               </div>
             {/each}
           </div>
+        </Card.Root>
+      {/if}
+
+      {#if gpuProcData.length > 0}
+        <Card.Root>
+          <Card.Header>
+            <Card.Title>GPU Processes</Card.Title>
+            <span class="text-xs text-muted-foreground">{gpuProcData.length} process(es), {gpuProcData.reduce((sum, p) => sum + p.mem_used_mb, 0).toLocaleString()} MB total</span>
+          </Card.Header>
+          <Card.Content>
+            <table class="w-full text-sm">
+              <thead>
+                <tr class="border-b text-left text-muted-foreground">
+                  <th class="pb-2 pr-4">PID</th>
+                  <th class="pb-2 pr-4">Process Name</th>
+                  <th class="pb-2 text-right">VRAM (MB)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each gpuProcData as proc}
+                  <tr class="border-b border-border/50">
+                    <td class="py-1.5 pr-4 font-mono">{proc.pid}</td>
+                    <td class="py-1.5 pr-4">{proc.process_name}</td>
+                    <td class="py-1.5 text-right font-medium">{proc.mem_used_mb.toLocaleString()}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </Card.Content>
         </Card.Root>
       {/if}
     </section>

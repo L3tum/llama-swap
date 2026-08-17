@@ -14,6 +14,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
+	"github.com/mostlygeek/llama-swap/internal/perf"
 	"github.com/mostlygeek/llama-swap/internal/process"
 	"github.com/mostlygeek/llama-swap/internal/router"
 	"github.com/mostlygeek/llama-swap/internal/store"
@@ -49,6 +50,9 @@ type apiModel struct {
 	// the UI's Model.modalities so the SSE feed and the OpenAI listing agree.
 	// Nil for peers and models without declared or discovered modalities.
 	Modalities *apiModalities `json:"modalities,omitempty"`
+	// VramMB is the process VRAM usage in MiB for the model's process, when
+	// known from per-process GPU stats.
+	VramMB int `json:"vram_mb,omitempty"`
 }
 
 type apiModalities struct {
@@ -125,6 +129,11 @@ func (s *Server) handleAPIActiveProfile(w http.ResponseWriter, r *http.Request) 
 func (s *Server) modelStatus() []apiModel {
 	running := s.local.RunningStatus()
 
+	var procStats []perf.GpuProcStat
+	if s.procStats != nil {
+		procStats = s.procStats.Latest()
+	}
+
 	ids := make([]string, 0, len(s.cfg.Models))
 	for id := range s.cfg.Models {
 		ids = append(ids, id)
@@ -165,7 +174,7 @@ func (s *Server) modelStatus() []apiModel {
 			}
 			modalities.Out = out
 		}
-		models = append(models, apiModel{
+		m := apiModel{
 			Id:              id,
 			Name:            mc.Name,
 			Description:     mc.Description,
@@ -179,7 +188,13 @@ func (s *Server) modelStatus() []apiModel {
 			UptimeMs:        uptimeMs,
 			LoadingProgress: loading.Progress,
 			LoadingMessage:  loading.Message,
-		})
+		}
+		if _, ok := running[id]; ok {
+			if p := s.local.GetProcess(id); p != nil {
+				m.VramMB = s.modelProcessVramMB(id, mc, p.Pid(), procStats)
+			}
+		}
+		models = append(models, m)
 	}
 
 	for peerID := range s.cfg.Peers {
@@ -660,7 +675,33 @@ func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 		sendPause()
 		sendInFlight(s.inflight.Current())
 
-		return func() { cancelAll(unsubscribe) }
+		// GPU process VRAM updates (fork feature): refresh the model status
+		// whenever the process stats collector reports a new snapshot.
+		var procUpdates chan []perf.GpuProcStat
+		var unsubProc func()
+		if s.procStats != nil {
+			procUpdates, unsubProc = s.procStats.Subscribe()
+		}
+		if procUpdates != nil {
+			done := r.Context().Done()
+			go func() {
+				for {
+					select {
+					case <-procUpdates:
+						sendModels()
+					case <-done:
+						return
+					}
+				}
+			}()
+		}
+
+		return func() {
+			if unsubProc != nil {
+				unsubProc()
+			}
+			cancelAll(unsubscribe)
+		}
 	})
 }
 
