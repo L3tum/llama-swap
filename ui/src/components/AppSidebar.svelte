@@ -11,6 +11,7 @@
   import { showUnlistedModels, groupByClass } from "../stores/modelDisplay";
   import { modelsMenuOpen, peersMenuOpen, modelsGroupsCollapsed } from "../stores/sidebar";
   import { groupModelsByClass, modelClassLabels, sectionStatusDotColor } from "../lib/modelClasses";
+  import { formatVram } from "../lib/format";
   import type { Model } from "../lib/types";
   import { isComposingKey } from "../lib/ime";
   import { groupModelsByPeer, peerLocalModelID } from "../lib/modelUtils";
@@ -124,6 +125,14 @@
           {:else}
             <span class={`size-2 shrink-0 rounded-full ${dotClass[statusDotColor(model)]}`}></span>
             <MiddleTruncate text={model.id} class="flex-1" />
+            {#if model.vram_mb && model.vram_mb > 0}
+              <span
+                class="shrink-0 text-[0.625rem] tabular-nums text-sidebar-foreground/50 group-data-[collapsible=icon]:hidden"
+                title="VRAM used"
+              >
+                {formatVram(model.vram_mb)}
+              </span>
+            {/if}
           {/if}
         </a>
       {/snippet}
