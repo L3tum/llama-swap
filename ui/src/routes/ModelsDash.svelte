@@ -28,7 +28,9 @@
   import { listCapabilityBadges, capabilityBadgeClass } from "../lib/capabilities";
   import { groupModelsByClass, modelClassLabels, sectionStatusDotColor } from "../lib/modelClasses";
   import type { Model, PeerStatus, Profile } from "../lib/types";
+  import { formatVram } from "../lib/format";
   import ModelLoadButton from "../components/ModelLoadButton.svelte";
+  import InflightIndicator from "../components/InflightIndicator.svelte";
   import Tag from "../components/Tag.svelte";
   import * as Card from "$lib/components/ui/card/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -240,14 +242,15 @@
         </div>
       {/if}
     {/if}
+    {#if model.vram_mb && model.vram_mb > 0}
+      <span class="text-muted-foreground text-xs tabular-nums" title="VRAM used">
+        {formatVram(model.vram_mb)}
+      </span>
+    {/if}
     <span class="text-muted-foreground text-xs uppercase tracking-wide">
       {model.state}{#if percent !== undefined}&nbsp;<span class="tabular-nums">{percent}%</span>{/if}
     </span>
-    {#if model.vram_mb && model.vram_mb > 0}
-      <span class="text-muted-foreground text-xs tabular-nums" title="VRAM used">
-        {model.vram_mb >= 1024 ? (model.vram_mb / 1024).toFixed(1) + " GB" : model.vram_mb + " MB"}
-      </span>
-    {/if}
+    <InflightIndicator modelId={model.id} />
     {#if model.unlisted}
       <Tag class="px-1.5 text-[0.625rem] uppercase">unlisted</Tag>
     {/if}
