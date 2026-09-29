@@ -75,17 +75,18 @@ func TestGroup_NewGroup_ErrorPath_ReleasesMonitors(t *testing.T) {
 			"a": {},
 		},
 	}
-	logs := logmon.NewGroup(io.Discard, false, false, false)
+	logs := logmon.NewGroup(io.Discard, true, true, true)
 	if _, err := NewGroup(conf, logs); err == nil {
 		t.Fatal("expected NewGroup to fail: member missing from Models")
 	}
-	// The error path deliberately does not close the shared proxy/upstream
-	// logs (in production they are owned by the server and outlive NewGroup),
-	// so the test closes them itself; otherwise their broadcastLoop
-	// goroutines are the +1s the leak check below would flag.
-	for _, m := range []*logmon.Monitor{logs.MuxLogs, logs.ProxyLogs, logs.UpstreamLogs, logs.HttpLogs} {
-		m.Close()
-	}
+	// The error path deliberately does not close the shared log group (in
+	// production it is owned by the server and outlives NewGroup), so the
+	// test closes its monitors itself; otherwise their broadcastLoop
+	// goroutines are the +4 the leak check below would flag.
+	logs.MuxLogs.Close()
+	logs.ProxyLogs.Close()
+	logs.UpstreamLogs.Close()
+	logs.HttpLogs.Close()
 
 	deadline := time.Now().Add(5 * time.Second)
 	min := runtime.NumGoroutine()
