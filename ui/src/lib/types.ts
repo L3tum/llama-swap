@@ -81,6 +81,8 @@ export interface ActivityLogEntry {
   id: number;
   timestamp: string;
   src: string;
+  remote_ip: string;
+  user_agent: string;
   model: string;
   task?: string;
   req_path: string;
