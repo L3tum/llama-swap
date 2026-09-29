@@ -77,7 +77,7 @@ func (s *Server) handleAPIPerformance(w http.ResponseWriter, r *http.Request) {
 	resp.Now = time.Now().UnixMilli()
 	resp.WaitingForModel = waitingForModel(s.perf)
 	if s.procStats != nil {
-		resp.GpuProcStats = s.procStats.Latest()
+		resp.GpuProcStats = s.annotateContainerNames(s.procStats.Latest())
 	}
 
 	w.Header().Set("Content-Type", "application/json")

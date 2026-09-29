@@ -386,6 +386,24 @@ func parseActivityQuery(r *http.Request) (store.ActivityQuery, error) {
 	return query, nil
 }
 
+// annotateContainerNames returns a copy of procs with ContainerName filled in
+// for PIDs that belong to a running docker container. The input slice comes
+// from the process stats ring buffer and must not be mutated. A request-local
+// parent-PID cache is shared between the lookups.
+func (s *Server) annotateContainerNames(procs []perf.GpuProcStat) []perf.GpuProcStat {
+	if len(procs) == 0 {
+		return procs
+	}
+
+	annotated := make([]perf.GpuProcStat, len(procs))
+	parentCache := make(map[int]int)
+	for i, p := range procs {
+		p.ContainerName = s.containerNames.nameFor(p.PID, parentCache)
+		annotated[i] = p
+	}
+	return annotated
+}
+
 // handleAPIVersion serves the build metadata.
 func (s *Server) handleAPIVersion(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
