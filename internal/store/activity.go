@@ -36,7 +36,12 @@ type ActivityLogEntry struct {
 	ID        int       `json:"id"`
 	Timestamp time.Time `json:"timestamp"`
 	Src       string    `json:"src"`
-	Model     string    `json:"model"`
+	// RemoteIP is the client's remote address. Values learned from proxy
+	// headers (X-Forwarded-For / X-Real-IP) carry an "xff:" prefix so the UI
+	// can tell untrusted values apart from the socket peer address.
+	RemoteIP  string `json:"remote_ip"`
+	UserAgent string `json:"user_agent"`
+	Model     string `json:"model"`
 	// Task is the kind of inference (chat, embedding, ...); see hint.Task.
 	Task string `json:"task,omitempty"`
 	// Route is "local" or "peer"; PeerID names the peer for peer requests.

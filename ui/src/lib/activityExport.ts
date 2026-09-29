@@ -120,6 +120,10 @@ export function activityCellText(row: ActivityLogEntry, columnId: string): strin
       return row.src || "-";
     case "task":
       return row.task || "-";
+    case "identity":
+      return row.remote_ip || "-";
+    case "user_agent":
+      return row.user_agent || "-";
     case "req_path":
       return row.req_path || "-";
     case "resp_status_code":
