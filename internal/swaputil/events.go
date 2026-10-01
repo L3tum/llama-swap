@@ -13,6 +13,7 @@ const ProcessLoadingEventID = 0x0A
 const InferencePausedEventID = 0x0B
 const UpstreamDetectedEventID = 0x0C
 const PeerCatalogChangedEventID = 0x0D
+const LoadChangedEventID = 0x0E
 
 // ProcessStateChangeEvent is emitted whenever a process transitions between
 // lifecycle states. States are carried as strings so this package stays a leaf
@@ -127,4 +128,14 @@ type PeerCatalogChangedEvent struct {
 
 func (e PeerCatalogChangedEvent) Type() uint32 {
 	return PeerCatalogChangedEventID
+}
+
+// LoadChangedEvent is emitted whenever the load-lock state changes (the global
+// lock is engaged/released, or a per-model lock is toggled). Subscribers that
+// need the state re-read it from the source (the router); the event itself
+// carries no payload.
+type LoadChangedEvent struct{}
+
+func (e LoadChangedEvent) Type() uint32 {
+	return LoadChangedEventID
 }
