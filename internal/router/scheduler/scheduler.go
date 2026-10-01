@@ -71,6 +71,12 @@ type Scheduler interface {
 	// is read-only: it never queues, starts or stops anything. Unknown targets
 	// are omitted from the result.
 	Evictions(targets []string) map[string]Eviction
+	// OnLocksChanged is called after the load-lock state changes. It re-runs
+	// the decision tree for queued requests: a queued request that would
+	// start a new load under an engaged lock is rejected with the locked
+	// error; requests that are still joinable (an in-flight swap for the same
+	// model) or fast-pathable (the model is ready) are not affected.
+	OnLocksChanged()
 }
 
 // Eviction describes what serving a target would cost at the moment it was
@@ -109,6 +115,10 @@ type Effects interface {
 	// StopProcesses stops the named processes in parallel and blocks until all
 	// have stopped. Unknown IDs are skipped.
 	StopProcesses(timeout time.Duration, ids []string)
+	// LoadBlocked reports whether loading modelID is currently blocked by an
+	// engaged load lock (global or per-model). The scheduler consults it
+	// before starting or queueing a new load.
+	LoadBlocked(modelID string) bool
 }
 
 // New returns a Scheduler selected by conf.Routing.Scheduler.Use, configured

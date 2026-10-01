@@ -3,11 +3,14 @@
   import { link } from "svelte-spa-router";
   import {
     activeProfile,
+    engageGlobalLock,
     fetchPlaygroundModels,
+    globalLock,
     inferencePaused,
     models,
     pauseInference,
     profiles,
+    releaseGlobalLock,
     resumeInference,
     selectorModels,
     unloadAllModels,
@@ -30,13 +33,14 @@
   import type { Model, PeerStatus, Profile } from "../lib/types";
   import { formatVram } from "../lib/format";
   import ModelLoadButton from "../components/ModelLoadButton.svelte";
+  import ModelLockButton from "../components/ModelLockButton.svelte";
   import InflightIndicator from "../components/InflightIndicator.svelte";
   import Tag from "../components/Tag.svelte";
   import * as Card from "$lib/components/ui/card/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as DropdownMenu from "$lib/components/ui/dropdown-menu/index.js";
   import { Tabs, TabsList, TabsTrigger, TabsContent } from "$lib/components/ui/tabs/index.js";
-  import { PowerOff, Loader2, ExternalLink, Boxes, Pause, Play, ChevronDown, ChevronRight, SlidersHorizontal, RefreshCw } from "@lucide/svelte";
+  import { PowerOff, Loader2, ExternalLink, Boxes, Pause, Play, ChevronDown, ChevronRight, SlidersHorizontal, RefreshCw, Lock, LockOpen } from "@lucide/svelte";
   import { modelServerPath, groupModelsByPeer, peerLocalModelID } from "../lib/modelUtils";
 
   let unloadingAll = $state(false);
@@ -207,6 +211,23 @@
       togglingPause = false;
     }
   }
+
+  let lockingAll = $state(false);
+
+  async function handleLockToggle(): Promise<void> {
+    lockingAll = true;
+    try {
+      if ($globalLock) {
+        await releaseGlobalLock();
+      } else {
+        await engageGlobalLock();
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      lockingAll = false;
+    }
+  }
 </script>
 
 {#snippet modelRow(model: Model, indented = false)}
@@ -265,6 +286,7 @@
       >
         <ExternalLink class="size-4" />
       </a>
+      <ModelLockButton {model} globalLocked={$globalLock} />
       <ModelLoadButton {model} />
     {/if}
     {#if percent !== undefined}
@@ -485,6 +507,7 @@
                       class="min-w-0 flex-1 truncate text-sm hover:text-foreground hover:underline"
                     >{target}</a>
                     {#if active && !targetModel.peerID}
+                      <ModelLockButton model={targetModel} globalLocked={$globalLock} />
                       <ModelLoadButton model={targetModel} />
                     {/if}
                   {:else}
@@ -569,6 +592,23 @@
               <Pause class="size-3.5" />
             {/if}
             {$inferencePaused ? "Resume" : "Pause"}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            class="flex-1 sm:flex-none"
+            onclick={handleLockToggle}
+            disabled={lockingAll}
+            title={$globalLock ? "No models will load while the lock is engaged" : "Engage the global load lock"}
+          >
+            {#if lockingAll}
+              <Loader2 class="size-3.5 animate-spin" />
+            {:else if $globalLock}
+              <Lock class="size-3.5" />
+            {:else}
+              <LockOpen class="size-3.5" />
+            {/if}
+            {$globalLock ? "Unlock All" : "Lock All"}
           </Button>
           <Button
             variant="outline"
