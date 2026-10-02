@@ -1,6 +1,15 @@
 ## Architecture
 
-- Use the existing technology choices: Go, TypeScript, Svelte, etc.
+Only use these technologies:
+
+- Go 1.27+
+- Typescript, Vite and Svelte 5 for UI (ui/)
+- Docker
+- Kubernetes (API, e.g. client-go) for cmd/kubeswap ONLY
+- Markdown
+- YAML
+- Makefile
+- bash
 
 ## Contribution Guidelines
 
