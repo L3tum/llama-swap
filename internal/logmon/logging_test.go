@@ -484,8 +484,9 @@ func TestMonitor_Close_Idempotent(t *testing.T) {
 
 // TestMonitor_WriteAfterClose verifies the late-write safety guarantee: a
 // stdout-drain write racing teardown must not panic (no send on a closed
-// channel), must not block, and must still reach the downstream writer and
-// the history buffer. Only live-broadcast delivery stops.
+// channel) and must not block. It still reaches the downstream writer, but is
+// neither retained in history nor broadcast (the buffer is released on Close
+// so a closed monitor cannot accumulate memory).
 func TestMonitor_WriteAfterClose(t *testing.T) {
 	var out bytes.Buffer
 	lm := NewWriter(&out)
@@ -505,8 +506,8 @@ func TestMonitor_WriteAfterClose(t *testing.T) {
 	if got := out.String(); got != "late" {
 		t.Errorf("downstream writer got %q, want %q", got, "late")
 	}
-	if got := string(lm.GetHistory()); got != "late" {
-		t.Errorf("history after Close got %q, want %q", got, "late")
+	if got := string(lm.GetHistory()); got != "" {
+		t.Errorf("history after Close got %q, want empty (not retained)", got)
 	}
 }
 
