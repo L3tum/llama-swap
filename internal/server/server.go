@@ -82,6 +82,11 @@ type Server struct {
 	// is shared across the Server instances a hot config reload creates.
 	pause *PauseState
 
+	// adoption is the result of comparing adopt-enabled models against
+	// running containers at construction time; nil when no model has
+	// adopt: true. See adoptionPlan.
+	adoption *adoptionPlan
+
 	local router.LocalRouter
 	peer  router.PeerRouter
 
@@ -347,6 +352,15 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, procSt
 	s.tools = tools
 
 	s.routes()
+
+	// Adoption must be planned and marked before any start can begin:
+	// startPreload below issues EnsureReady for preloaded models, and an
+	// adopted model whose flag is not yet set would run its `docker run`
+	// cmd and hit "container name already in use".
+	s.adoption = planAdoption(s.shutdownCtx, cfg, logs.ProxyLogs)
+	if s.adoption != nil {
+		s.applyAdoption(s.adoption)
+	}
 	s.startPreload()
 	return s, nil
 }
@@ -696,6 +710,19 @@ func (s *Server) CloseStreams() {
 // down. Call CloseStreams before httpServer.Shutdown so SSE streams do not
 // block the drain.
 func (s *Server) Shutdown(timeout time.Duration) error {
+	return s.shutdownWith(timeout, nil)
+}
+
+// ShutdownWithDetach is like Shutdown, but the named local models are
+// detached instead of stopped: their tracked child process (e.g. the local
+// `docker run` client) is killed without running their stop command, so the
+// upstream container keeps running for the replacement server to adopt.
+// Unknown or non-detachable models are stopped the usual way.
+func (s *Server) ShutdownWithDetach(timeout time.Duration, detach []string) error {
+	return s.shutdownWith(timeout, detach)
+}
+
+func (s *Server) shutdownWith(timeout time.Duration, detach []string) error {
 	if !s.shuttingDown.CompareAndSwap(false, true) {
 		return nil
 	}
@@ -715,19 +742,36 @@ func (s *Server) Shutdown(timeout time.Duration) error {
 		errs = append(errs, err)
 	}
 
-	for _, rt := range []router.Router{s.local, s.peer} {
-		if rt == nil {
-			continue
-		}
+	// Detached models keep their upstream running: their tracked child is
+	// killed without running their stop command, so the container survives
+	// for the new server generation to adopt (see adoption.go).
+	if s.local != nil {
 		wg.Add(1)
-		go func(rt router.Router) {
+		go func() {
 			defer wg.Done()
-			if err := rt.Shutdown(timeout); err != nil {
+			var err error
+			if len(detach) > 0 {
+				err = s.local.ShutdownWithDetach(timeout, detach)
+			} else {
+				err = s.local.Shutdown(timeout)
+			}
+			if err != nil {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
 			}
-		}(rt)
+		}()
+	}
+	if s.peer != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.peer.Shutdown(timeout); err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		}()
 	}
 
 	wg.Wait()

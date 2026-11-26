@@ -74,6 +74,13 @@ type LocalRouter interface {
 	// every target.
 	Unload(timeout time.Duration, models ...string)
 
+	// ShutdownWithDetach is like Router.Shutdown, but the named models are
+	// detached instead of stopped: their tracked child process is killed
+	// without running their stop command, so the upstream (e.g. a docker
+	// container) keeps running for the next server generation to adopt.
+	// Unknown or non-detachable models are stopped the usual way.
+	ShutdownWithDetach(timeout time.Duration, detach []string) error
+
 	// ProcessLogger returns the log monitor for the named model's process.
 	// modelID must be a real (non-alias) config key. Returns false when the
 	// model is not known to this router.

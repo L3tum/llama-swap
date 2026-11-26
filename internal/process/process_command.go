@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -78,6 +79,11 @@ const cmdWaitDelay = 10 * time.Second
 // bounds the rare case where a process is still alive when its context is cut.
 const parentCancelGraceTimeout = time.Second
 
+// detachGraceTimeout bounds how long Detach waits for the tracked child to
+// exit after SIGTERM before force-killing its process group. A `docker run`
+// client dies on SIGTERM, so this only matters for misbehaving children.
+const detachGraceTimeout = 5 * time.Second
+
 // startReq asks the run loop to bring the process up. Run and EnsureReady share
 // this one request type — and therefore one code path — so there is only ever a
 // single way to start a process. block selects the caller's semantics: Run parks
@@ -132,6 +138,16 @@ type ProcessCommand struct {
 	startCh     chan startReq
 	stopCh      chan stopReq
 	waitReadyCh chan waitReadyReq
+	detachCh    chan detachReq
+
+	// detachAbort is set by the run loop just before it cancels an in-flight
+	// start in response to a detach request. doStart's abort path reads it
+	// to decide whether the interruption came from a detach: if so, the
+	// child is killed without running CmdStop (the upstream container is
+	// not this start's to stop). Written and cleared only by the run loop
+	// around a single cancelStart/reap pair, and read only by the in-flight
+	// doStart goroutine.
+	detachAbort atomic.Bool
 
 	// current Status. Written only by run(); read by State() and Status()
 	// via atomic load.
@@ -150,9 +166,27 @@ type ProcessCommand struct {
 	// ready. Cleared at the start of each doStart; nil until detection
 	// succeeds.
 	detected atomic.Pointer[capcompat.Info]
+
+	// adopt arms a one-shot attach start: the first start runs
+	// <adopt.Binary> wait <target> (adopting a container that is already
+	// running) instead of config.Cmd. Written by AdoptContainer before the
+	// first start can begin, consumed by doStart from the run loop, so the
+	// two need a lock.
+	adoptMu    sync.Mutex
+	adoptArmed bool
+	adopt      Adoption
+}
+
+// detachReq asks the run loop to kill the tracked child process without
+// running CmdStop and without a graceful wait. The upstream (e.g. a docker
+// container) is expected to keep running under the next server generation.
+type detachReq struct {
+	respond chan error
 }
 
 var _ Process = (*ProcessCommand)(nil)
+var _ Detacher = (*ProcessCommand)(nil)
+var _ Adopter = (*ProcessCommand)(nil)
 
 func New(
 	parentCtx context.Context,
@@ -186,6 +220,7 @@ func New(
 		startCh:     make(chan startReq),
 		stopCh:      make(chan stopReq),
 		waitReadyCh: make(chan waitReadyReq),
+		detachCh:    make(chan detachReq),
 		waitDelay:   cmdWaitDelay,
 	}
 	p.status.Store(&Status{State: StateStopped})
@@ -452,6 +487,35 @@ func (p *ProcessCommand) run() {
 				req.respond <- ErrStartAborted
 				pendingStop = &stop
 
+			// Detach arrived while doStart was still running. Detach must
+			// not wait for the start to settle: reload latency must not
+			// depend on model-load progress, and the health-check deadline
+			// keeps extending while the upstream reports progress, so a
+			// mid-load detach could otherwise block indefinitely. Cancel
+			// the start, reap it, kill any child that reached exec without
+			// running CmdStop, and answer both requests. If doStart's own
+			// abort path already tore the child down (error result), res.cmd
+			// is nil and there is nothing to kill.
+			case det := <-p.detachCh:
+				// Mark the interruption as a detach BEFORE cancelling so
+				// doStart's abort path sees it and skips CmdStop (a 5s
+				// graceful wait plus CmdStop would both violate detach
+				// semantics and input-delay the detach response).
+				p.detachAbort.Store(true)
+				cancelStart()
+				res := <-resultCh
+				if res.cmd != nil {
+					// doStart crossed the finish line before cancellation:
+					// it returned a live cmd and killed nothing, so the
+					// client dies here — without CmdStop.
+					p.killProcessNoStop(res.cmd, res.cancel, res.cmdDone, detachGraceTimeout)
+				}
+				p.detachAbort.Store(false)
+				setState(StateStopped)
+				notifyWaiters(fmt.Errorf("[%s] detached", p.id))
+				req.respond <- fmt.Errorf("[%s] detached", p.id)
+				det.respond <- nil
+
 			// Parent context cancelled (e.g. config reload) while doStart
 			// was still running. Stop() returns early when parentCtx is
 			// done and never sends on stopCh, so we must handle shutdown
@@ -477,6 +541,23 @@ func (p *ProcessCommand) run() {
 			if pendingStop != nil {
 				pendingStop.respond <- nil
 			}
+
+		// Detach: kill the tracked child process (e.g. the local `docker run`
+		// client) without running CmdStop — the upstream is expected to keep
+		// running under the next server generation.
+		case req := <-p.detachCh:
+			if cmd != nil {
+				p.proxyLogger.Infof("<%s> detaching tracked process without running cmdStop", p.id)
+				p.killProcessNoStop(cmd, cmdCancel, cmdDone, detachGraceTimeout)
+				cmd = nil
+				cmdDone = nil
+				cmdCancel = nil
+				p.handler.Store(nil)
+				setState(StateStopped)
+				notifyWaiters(fmt.Errorf("[%s] detached", p.id))
+				respondRun(nil)
+			}
+			req.respond <- nil
 
 		// Stop: tear down a running process.
 		case stop := <-p.stopCh:
@@ -516,6 +597,37 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 	args, err := p.config.SanitizedCommand()
 	if err != nil {
 		return startResult{err: fmt.Errorf("unable to get sanitized command: %w", err)}
+	}
+
+	// A one-shot adoption start runs `<binary> wait <ref>` instead of the
+	// model cmd: it tracks the lifetime of a container that is already
+	// running (see AdoptContainer). Health checks and stop signals are
+	// unchanged, EXCEPT the failure paths: an attach failure must kill only
+	// the local client, never run CmdStop, because the container belongs
+	// to another server generation (or the user), not to this start.
+	adoptedStart := false
+	attachTarget := ""
+	p.adoptMu.Lock()
+	var adoption Adoption
+	if p.adoptArmed {
+		adoptedStart = true
+		adoption = p.adopt
+		p.adoptArmed = false
+		p.adopt = Adoption{}
+	}
+	p.adoptMu.Unlock()
+	if adoptedStart {
+		// Bind the attach to the container ID captured at plan time, not to
+		// the --name/--cidfile reference: container IDs are never reused, so
+		// a different container that later reuses the name cannot be
+		// attached by mistake. Fall back to the reference when no ID was
+		// captured.
+		attachTarget = adoption.ContainerID
+		if attachTarget == "" {
+			attachTarget = adoption.Ref
+		}
+		p.proxyLogger.Infof("<%s> adopting existing container %q via %q wait %q", p.id, adoption.Ref, adoption.Binary, attachTarget)
+		args = []string{adoption.Binary, "wait", attachTarget}
 	}
 
 	proxyURL, err := url.Parse(p.config.Proxy)
@@ -600,6 +712,27 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 	}()
 
 	abort := func(err error) startResult {
+		if adoptedStart || p.detachAbort.Load() {
+			// The container behind the `docker wait` client (or the upstream
+			// behind a detached start) is not this start's to stop: on an
+			// attach failure the previous server generation — or the caller
+			// that asked for the detach — still owns it. Only the local
+			// client dies; CmdStop is deliberately skipped.
+			if err != ErrStartAborted {
+				p.proxyLogger.Infof("<%s> aborting start without running cmdStop: %v", p.id, err)
+				if adoptedStart && !p.detachAbort.Load() {
+					// The attach failed on its own merits (health timeout,
+					// crashed container), not because a detach interrupted
+					// it: the container was left running and still owns its
+					// name, so the next native start would fail with
+					// "container name already in use" until it is removed.
+					// Name the recovery explicitly.
+					p.proxyLogger.Warnf("<%s> attach to container %q failed but the container was left running and still owns the name %q; if it should not keep running, remove it with %q rm -f %q", p.id, attachTarget, adoption.Ref, adoption.Binary, adoption.Ref)
+				}
+			}
+			p.killProcessNoStop(cmd, cmdCancel, cmdDone, detachGraceTimeout)
+			return startResult{err: err}
+		}
 		p.killProcess(cmd, cmdCancel, cmdDone, 5*time.Second)
 		return startResult{err: err}
 	}
@@ -806,6 +939,45 @@ func (p *ProcessCommand) killProcess(cmd *exec.Cmd, cancel context.CancelFunc, c
 	<-cmdDone
 }
 
+// killProcessNoStop is like killProcess but never runs the model's stop
+// command: it signals the process tree directly (SIGTERM, escalating to
+// SIGKILL after timeout) and cancels the command context only after the
+// child has been reaped. Used for detach and for aborting an adoption
+// start — killing a tracked `docker run` / `docker wait` client must not
+// stop the container it was attached to.
+//
+// The wait-for-reap-then-cancel order is load-bearing: os/exec's watchCtx
+// calls cmd.Cancel — which doStart wires to sendStopSignal, i.e. the
+// model's CmdStop — only when the context is cancelled while cmd.Wait() is
+// still pending. Once Wait() has returned (cmdDone is closed) the watcher
+// has already exited without calling Cancel, so cancelling then merely
+// releases the context. Verified against Go 1.27's os/exec and pinned by
+// TestProcessCommand_AdoptedHealthTimeoutSkipsCmdStop.
+func (p *ProcessCommand) killProcessNoStop(cmd *exec.Cmd, cancel context.CancelFunc, cmdDone <-chan struct{}, timeout time.Duration) {
+	if cmd == nil {
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	if err := terminateProcessTree(cmd); err != nil {
+		p.proxyLogger.Warnf("[%s] terminating the tracked client process failed: %v", p.id, err)
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-cmdDone:
+	case <-timer.C:
+		_ = killProcessTree(cmd)
+	}
+	<-cmdDone
+	if cancel != nil {
+		// The child is already reaped, so exec does not fire cmd.Cancel
+		// (which would run CmdStop); this only releases the context.
+		cancel()
+	}
+}
+
 func (p *ProcessCommand) ID() string {
 	return p.id
 }
@@ -883,6 +1055,52 @@ func (p *ProcessCommand) Stop(timeout time.Duration) error {
 	}
 	select {
 	case p.stopCh <- req:
+	case <-p.parentCtx.Done():
+		return fmt.Errorf("[%s] shutdown", p.id)
+	}
+	return <-req.respond
+}
+
+// Adoption is the target of a one-shot attach start armed via
+// AdoptContainer.
+type Adoption struct {
+	// Binary is the docker or podman binary that owns the container.
+	Binary string
+	// Ref is the container reference the spec was verified against at plan
+	// time (the --name value or the --cidfile contents); used in logs.
+	Ref string
+	// ContainerID is the container's inspect "Id" captured at plan time.
+	// The attach runs `<Binary> wait <ContainerID>` so it binds to exactly
+	// the verified container: container IDs are never reused, so a
+	// different container that later reuses the name cannot be attached by
+	// mistake. When empty, Ref is used instead.
+	ContainerID string
+}
+
+// AdoptContainer arms a one-shot attach start: the first start of this
+// process runs `<a.Binary> wait <target>` instead of config.Cmd, tracking
+// the lifetime of a container that is already running. The substitution
+// happens at most once; after any stop the process starts with the normal
+// cmd.
+//
+// It must be called before the first start can begin (e.g. during server
+// setup, before requests or preloads are served).
+func (p *ProcessCommand) AdoptContainer(a Adoption) {
+	p.adoptMu.Lock()
+	defer p.adoptMu.Unlock()
+	p.adoptArmed = true
+	p.adopt = a
+}
+
+// Detach kills the tracked child process without running CmdStop and
+// without waiting for a graceful shutdown: the upstream (e.g. a docker
+// container behind the `docker run` client) is expected to keep running
+// under the next server generation. It returns nil when the process is not
+// running, so callers can detach unconditionally.
+func (p *ProcessCommand) Detach() error {
+	req := detachReq{respond: make(chan error, 1)}
+	select {
+	case p.detachCh <- req:
 	case <-p.parentCtx.Done():
 		return fmt.Errorf("[%s] shutdown", p.id)
 	}

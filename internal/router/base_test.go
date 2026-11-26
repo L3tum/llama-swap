@@ -1122,3 +1122,96 @@ func TestBaseRouter_LockRejectsQueuedRequest(t *testing.T) {
 		t.Fatal("a's request did not complete after a became ready")
 	}
 }
+
+// nonDetachable exposes a process.Process without a Detach method, so
+// ShutdownWithDetach must fall back to the regular Stop for it.
+type nonDetachable struct{ process.Process }
+
+// TestBaseRouter_ShutdownWithDetach verifies the adoption-aware shutdown:
+// processes in the detach list are detached (killed without cmdStop), the
+// rest are stopped the usual way, and non-Detacher processes fall back to
+// Stop.
+func TestBaseRouter_ShutdownWithDetach(t *testing.T) {
+	a := newFakeProcess("a")
+	a.markReady()
+	go a.Run(0)
+
+	b := newFakeProcess("b")
+	b.markReady()
+	go b.Run(0)
+
+	c := newFakeProcess("c")
+	c.markReady()
+	go c.Run(0)
+
+	rt := newTestBase(t, map[string]process.Process{
+		"a": a,
+		"b": b,
+		"c": nonDetachable{c},
+	}, &stubPlanner{})
+
+	if err := rt.ShutdownWithDetach(time.Second, []string{"a"}); err != nil {
+		t.Fatalf("ShutdownWithDetach: %v", err)
+	}
+
+	if got := a.detachCalls.Load(); got != 1 {
+		t.Errorf("a.detachCalls=%d, want 1 (in the detach list)", got)
+	}
+	if got := a.stopCalls.Load(); got != 0 {
+		t.Errorf("a.stopCalls=%d, want 0 (detached processes are not stopped)", got)
+	}
+	if got := b.stopCalls.Load(); got != 1 {
+		t.Errorf("b.stopCalls=%d, want 1 (not in the detach list)", got)
+	}
+	if got := c.stopCalls.Load(); got != 1 {
+		t.Errorf("c.stopCalls=%d, want 1 (non-Detacher falls back to Stop)", got)
+	}
+
+	// Second shutdown reports already in progress, like Shutdown does.
+	if err := rt.Shutdown(0); err == nil {
+		t.Errorf("second Shutdown returned nil, want error")
+	}
+}
+
+// TestBaseRouter_ShutdownWithDetach_DetachFailureFallsBackToStop verifies
+// that a model whose detach fails is still torn down via the regular Stop,
+// so a detach error can never leave the old generation's process alive.
+func TestBaseRouter_ShutdownWithDetach_DetachFailureFallsBackToStop(t *testing.T) {
+	a := newFakeProcess("a")
+	a.markReady()
+	go a.Run(0)
+	a.detachErr = fmt.Errorf("simulated detach failure")
+
+	rt := newTestBase(t, map[string]process.Process{"a": a}, &stubPlanner{})
+
+	if err := rt.ShutdownWithDetach(time.Second, []string{"a"}); err != nil {
+		t.Fatalf("ShutdownWithDetach: %v", err)
+	}
+
+	if got := a.detachCalls.Load(); got != 1 {
+		t.Errorf("a.detachCalls=%d, want 1", got)
+	}
+	if got := a.stopCalls.Load(); got != 1 {
+		t.Errorf("a.stopCalls=%d, want 1 (Stop fallback after detach failure)", got)
+	}
+}
+
+// TestBaseRouter_ShutdownWithDetach_UnknownModelIDIgnored verifies that a
+// detach list entry that does not name a process in this router is ignored
+// rather than failing the shutdown (model IDs are global; the list can name
+// models another router generation's router owned).
+func TestBaseRouter_ShutdownWithDetach_UnknownModelIDIgnored(t *testing.T) {
+	b := newFakeProcess("b")
+	b.markReady()
+	go b.Run(0)
+
+	rt := newTestBase(t, map[string]process.Process{"b": b}, &stubPlanner{})
+
+	if err := rt.ShutdownWithDetach(time.Second, []string{"unknown"}); err != nil {
+		t.Fatalf("ShutdownWithDetach: %v", err)
+	}
+
+	if got := b.stopCalls.Load(); got != 1 {
+		t.Errorf("b.stopCalls=%d, want 1 (processes outside the detach list stop normally)", got)
+	}
+}
