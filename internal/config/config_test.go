@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mostlygeek/llama-swap/internal/dockerutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2032,4 +2033,103 @@ routing:
 	cfg, err := LoadConfigFromReader(strings.NewReader(yaml))
 	require.NoError(t, err)
 	assert.Equal(t, 5, cfg.Routing.Scheduler.Settings.Fifo.Priority["gemma"])
+}
+
+func TestConfig_AdoptValidation(t *testing.T) {
+	t.Run("docker run cmd with --name is accepted", func(t *testing.T) {
+		content := `
+models:
+  m1:
+    cmd: docker run --name ${MODEL_ID} --rm -p ${PORT}:8080 image
+    adopt: true
+`
+		cfg, err := LoadConfigFromReader(strings.NewReader(content))
+		require.NoError(t, err)
+		assert.True(t, cfg.Models["m1"].Adopt)
+	})
+
+	t.Run("podman run cmd with --cidfile is accepted even if the file does not exist yet", func(t *testing.T) {
+		content := `
+models:
+  m1:
+    cmd: podman run --cidfile /nonexistent/container.id -p ${PORT}:8080 image
+    adopt: true
+`
+		cfg, err := LoadConfigFromReader(strings.NewReader(content))
+		require.NoError(t, err)
+		assert.True(t, cfg.Models["m1"].Adopt)
+	})
+
+	t.Run("non-docker cmd is rejected", func(t *testing.T) {
+		content := `
+models:
+  m1:
+    cmd: llama-server --port ${PORT}
+    adopt: true
+`
+		_, err := LoadConfigFromReader(strings.NewReader(content))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "adopt: true requires cmd to be a docker run or podman run command")
+	})
+
+	t.Run("docker run without --name or --cidfile is rejected", func(t *testing.T) {
+		content := `
+models:
+  m1:
+    cmd: docker run --rm -p ${PORT}:8080 image
+    adopt: true
+`
+		_, err := LoadConfigFromReader(strings.NewReader(content))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "adopt: true requires cmd to set --name or --cidfile")
+	})
+
+	t.Run("adopt false accepts any cmd", func(t *testing.T) {
+		content := `
+models:
+  m1:
+    cmd: llama-server --port ${PORT}
+    adopt: false
+`
+		cfg, err := LoadConfigFromReader(strings.NewReader(content))
+		require.NoError(t, err)
+		assert.False(t, cfg.Models["m1"].Adopt)
+	})
+
+	t.Run("adopt defaults to false", func(t *testing.T) {
+		content := `
+models:
+  m1:
+    cmd: docker run --name m1 -p ${PORT}:8080 image
+`
+		cfg, err := LoadConfigFromReader(strings.NewReader(content))
+		require.NoError(t, err)
+		assert.False(t, cfg.Models["m1"].Adopt)
+	})
+}
+
+// TestConfig_SanitizeCommandDelegatesToDockerUtil pins the deduplication:
+// config.SanitizeCommand must produce exactly what dockerutil.SplitCommand
+// produces, for the corpus of commands the loader historically accepted.
+// If the two ever diverge, adoption matching and actual execution would
+// tokenize the same cmd differently.
+func TestConfig_SanitizeCommandDelegatesToDockerUtil(t *testing.T) {
+	cases := []string{
+		"docker run --name m1 image",
+		"docker run --name m1 \\\n  image",
+		"# comment\ndocker run image",
+		"cmd --flag \"quoted value\" single",
+		"",
+	}
+	for _, cmd := range cases {
+		want, errWant := SanitizeCommand(cmd)
+		got, errGot := dockerutil.SplitCommand(cmd)
+		if (errWant == nil) != (errGot == nil) {
+			t.Errorf("%q: SanitizeCommand error %v, SplitCommand error %v", cmd, errWant, errGot)
+			continue
+		}
+		if errWant == nil && !slices.Equal(want, got) {
+			t.Errorf("%q: SanitizeCommand = %v, SplitCommand = %v", cmd, want, got)
+		}
+	}
 }

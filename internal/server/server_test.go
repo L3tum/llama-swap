@@ -33,16 +33,22 @@ type stubRouter struct {
 	response      string
 	serveHTTP     func(http.ResponseWriter, *http.Request)
 	shutdownCalls atomic.Int32
-	running       map[string]process.ProcessState
-	readySince    map[string]time.Time
-	loading       map[string]*process.LoadingProgress
-	unloadCalls   atomic.Int32
-	unloadModels  []string
-	unloadTimeout time.Duration
-	onUnload      func()
-	loggers       map[string]*logmon.Monitor
-	evictions     map[string]router.Eviction
-	evictionsErr  error
+	// detachCalls records ShutdownWithDetach separately from
+	// Shutdown, so tests can assert which flavor was called.
+	detachCalls atomic.Int32
+	// lastDetachList is the detach list of the most recent
+	// ShutdownWithDetach call.
+	lastDetachList []string
+	running        map[string]process.ProcessState
+	readySince     map[string]time.Time
+	loading        map[string]*process.LoadingProgress
+	unloadCalls    atomic.Int32
+	unloadModels   []string
+	unloadTimeout  time.Duration
+	onUnload       func()
+	loggers        map[string]*logmon.Monitor
+	evictions      map[string]router.Eviction
+	evictionsErr   error
 
 	// load-lock state and call recording
 	globalLocked     bool
@@ -65,6 +71,12 @@ func (s *stubRouter) RefreshCatalog(context.Context, string) (bool, error) {
 	return false, nil
 }
 func (s *stubRouter) Shutdown(_ time.Duration) error { s.shutdownCalls.Add(1); return nil }
+func (s *stubRouter) ShutdownWithDetach(_ time.Duration, detach []string) error {
+	s.shutdownCalls.Add(1)
+	s.detachCalls.Add(1)
+	s.lastDetachList = append([]string(nil), detach...)
+	return nil
+}
 func (s *stubRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.serveHTTP != nil {
 		s.serveHTTP(w, r)

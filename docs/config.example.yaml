@@ -688,6 +688,20 @@ models:
     # - processes have 5 seconds to shutdown until forceful termination is attempted
     cmdStop: docker stop ${MODEL_ID}
 
+    # adopt: attach to an already-running container on the first start
+    # - optional, default: false
+    # - when true and a container matching cmd is already running, llama-swap
+    #   attaches to it instead of re-running cmd; the match checks the image,
+    #   -e env vars, -p port bindings, -v volumes, and (when present in cmd)
+    #   the entrypoint and command args
+    # - cmd must be a docker run or podman run command with --name or
+    #   --cidfile; the configuration fails to load otherwise
+    # - keeps containers alive across config reloads: on reload the old
+    #   server's docker/podman client is killed without running cmdStop and
+    #   the new server attaches to the same container
+    # - when no matching running container exists, the model starts normally
+    adopt: true
+
 # hooks: a dictionary of event triggers and actions
 # - optional, default: empty dictionary
 # - the only supported hook is on_startup

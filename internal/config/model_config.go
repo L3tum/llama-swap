@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"runtime"
 
+	"github.com/mostlygeek/llama-swap/internal/dockerutil"
 	"gopkg.in/yaml.v3"
 )
 
@@ -137,8 +138,15 @@ type CompatConfig struct {
 }
 
 type ModelConfig struct {
-	Cmd           string   `yaml:"cmd"`
-	CmdStop       string   `yaml:"cmdStop"`
+	Cmd     string `yaml:"cmd"`
+	CmdStop string `yaml:"cmdStop"`
+
+	// Adopt, when true, makes the model's first start attach to an
+	// already-running docker/podman container whose spec matches this
+	// model's cmd instead of re-running the cmd. Validated at load time:
+	// cmd must be a docker run or podman run command with --name or
+	// --cidfile.
+	Adopt         bool     `yaml:"adopt"`
 	Proxy         string   `yaml:"proxy"`
 	Aliases       []string `yaml:"aliases"`
 	Env           []string `yaml:"env"`
@@ -243,6 +251,28 @@ func (m *ModelConfig) UnmarshalYAML(node *yaml.Node) error {
 	}
 
 	*m = ModelConfig(defaults)
+	return nil
+}
+
+// validateAdoption checks that a model configured with adopt: true could
+// ever adopt a container: its cmd must be a docker run or podman run command
+// and must name the container it starts (--name or --cidfile). The cidfile's
+// contents are intentionally not checked here: the file only exists once a
+// container has been created, so an unreadable file at load time is not a
+// config error.
+func validateAdoption(modelID string, m ModelConfig) error {
+	if !m.Adopt {
+		return nil
+	}
+	spec, err := dockerutil.ParseRun(m.Cmd)
+	if err != nil {
+		// %w so callers can inspect the underlying cause (not a
+		// docker/podman run command, etc.).
+		return fmt.Errorf("model %s: adopt: true requires cmd to be a docker run or podman run command: %w", modelID, err)
+	}
+	if spec.Name == "" && spec.CIDFile == "" {
+		return fmt.Errorf("model %s: adopt: true requires cmd to set --name or --cidfile", modelID)
+	}
 	return nil
 }
 

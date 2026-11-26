@@ -491,6 +491,11 @@
                         "default": "",
                         "description": "Command to run to stop the model gracefully. Uses ${PID} macro for upstream process id. If empty, default shutdown behavior is used."
                     },
+                    "adopt": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, the model's first start attaches to an already-running docker/podman container whose spec matches cmd (image, -e env, -p ports, -v volumes, entrypoint and command args) instead of re-running cmd. cmd must be a docker run or podman run command with --name or --cidfile (validated at load time). If no matching running container exists the model starts normally. Used to keep containers alive across config reloads."
+                    },
                     "name": {
                         "type": "string",
                         "default": "",

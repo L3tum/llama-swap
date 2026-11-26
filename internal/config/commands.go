@@ -1,46 +1,17 @@
 package config
 
 import (
-	"fmt"
-	"runtime"
 	"strings"
 
-	"github.com/billziss-gh/golib/shlex"
+	"github.com/mostlygeek/llama-swap/internal/dockerutil"
 )
 
+// SanitizeCommand cleans a possibly multi-line command and splits it into
+// arguments. It delegates to dockerutil.SplitCommand so that command
+// preprocessing has exactly one implementation — adoption matching and
+// actual execution must never see different tokenizations of the same cmd.
 func SanitizeCommand(cmdStr string) ([]string, error) {
-	var cleanedLines []string
-	for _, line := range strings.Split(cmdStr, "\n") {
-		trimmed := strings.TrimSpace(line)
-		// Skip comment lines
-		if strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		// Handle trailing backslashes by replacing with space
-		if strings.HasSuffix(trimmed, "\\") {
-			cleanedLines = append(cleanedLines, strings.TrimSuffix(trimmed, "\\")+" ")
-		} else {
-			cleanedLines = append(cleanedLines, line)
-		}
-	}
-
-	// put it back together
-	cmdStr = strings.Join(cleanedLines, "\n")
-
-	// Split the command into arguments
-	var args []string
-	if runtime.GOOS == "windows" {
-		args = shlex.Windows.Split(cmdStr)
-	} else {
-		args = shlex.Posix.Split(cmdStr)
-	}
-
-	// Ensure the command is not empty
-	if len(args) == 0 {
-		return nil, fmt.Errorf("empty command")
-	}
-
-	return args, nil
+	return dockerutil.SplitCommand(cmdStr)
 }
 
 func StripComments(cmdStr string) string {

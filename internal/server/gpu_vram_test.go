@@ -34,29 +34,44 @@ func TestServer_GPUProcessVramMatchesRootAndDescendants(t *testing.T) {
 	}
 }
 
-func TestServer_DockerContainerRefs(t *testing.T) {
+func TestServer_ContainerRefAndBinary(t *testing.T) {
 	dir := t.TempDir()
 	cidPath := filepath.Join(dir, "container.id")
 	if err := os.WriteFile(cidPath, []byte("abc123\n"), 0o644); err != nil {
 		t.Fatalf("write cidfile: %v", err)
 	}
 
-	refs := dockerContainerRefs(config.ModelConfig{Cmd: "docker run --rm --env FOO=bar --gpus all --name llama-model --cidfile " + cidPath + " image"})
-	want := map[string]bool{"llama-model": true, "abc123": true}
-	if len(refs) != len(want) {
-		t.Fatalf("refs = %v, want two refs", refs)
+	// --name takes precedence over --cidfile: they point at the same
+	// container, so the name is the more stable reference.
+	ref, binary := containerRefAndBinary(config.ModelConfig{Cmd: "docker run --rm --env FOO=bar --gpus all --name llama-model --cidfile " + cidPath + " image"})
+	if ref != "llama-model" || binary != "docker" {
+		t.Fatalf("ref=%q binary=%q, want llama-model/docker", ref, binary)
 	}
-	for _, ref := range refs {
-		if !want[ref] {
-			t.Fatalf("unexpected ref %q in %v", ref, refs)
-		}
+
+	// Without --name, the cidfile contents are used.
+	ref, binary = containerRefAndBinary(config.ModelConfig{Cmd: "docker run --cidfile " + cidPath + " image"})
+	if ref != "abc123" || binary != "docker" {
+		t.Fatalf("ref=%q binary=%q, want abc123/docker", ref, binary)
+	}
+
+	// Podman is accepted the same way docker is, and the binary is
+	// reported so inspect runs against the same runtime.
+	ref, binary = containerRefAndBinary(config.ModelConfig{Cmd: "podman run --name podman-model image"})
+	if ref != "podman-model" || binary != "podman" {
+		t.Fatalf("ref=%q binary=%q, want podman-model/podman", ref, binary)
+	}
+
+	// A path-qualified binary keeps its path.
+	ref, binary = containerRefAndBinary(config.ModelConfig{Cmd: "/usr/local/bin/docker run --name path-model image"})
+	if ref != "path-model" || binary != "/usr/local/bin/docker" {
+		t.Fatalf("ref=%q binary=%q, want path-model//usr/local/bin/docker", ref, binary)
 	}
 }
 
-func TestServer_DockerContainerRefsStopsAtImage(t *testing.T) {
-	refs := dockerContainerRefs(config.ModelConfig{Cmd: "docker run --rm image --name not-the-container"})
-	if len(refs) != 0 {
-		t.Fatalf("refs = %v, want none after image", refs)
+func TestServer_ContainerRefAndBinaryStopsAtImage(t *testing.T) {
+	ref, binary := containerRefAndBinary(config.ModelConfig{Cmd: "docker run --rm image --name not-the-container"})
+	if ref != "" || binary != "" {
+		t.Fatalf("ref=%q binary=%q, want empty after image", ref, binary)
 	}
 }
 
@@ -76,7 +91,7 @@ func TestServer_ModelProcessVramCachesDockerInspectByProcessPID(t *testing.T) {
 	}
 
 	inspectCalls := 0
-	dockerInspectContainerPID = func(ref string) (int, error) {
+	dockerInspectContainerPID = func(binary, ref string) (int, error) {
 		inspectCalls++
 		return 800, nil
 	}
@@ -114,7 +129,10 @@ func TestServer_ModelProcessVramIncludesNamedDockerContainer(t *testing.T) {
 		}
 		return parents[pid], nil
 	}
-	dockerInspectContainerPID = func(ref string) (int, error) {
+	dockerInspectContainerPID = func(binary, ref string) (int, error) {
+		if binary != "docker" {
+			t.Fatalf("inspect binary = %q, want docker", binary)
+		}
 		if ref != "llama-model" {
 			t.Fatalf("inspect ref = %q, want llama-model", ref)
 		}

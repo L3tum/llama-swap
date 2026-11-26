@@ -399,12 +399,18 @@ func main() {
 		activeStorePaths = newStorePaths
 		activeMu.Unlock()
 
+		// Models that newSrv is adopting and that still run under old must be
+		// detached when old shuts down: their local docker/podman client is
+		// killed without running its stop command, so the container keeps
+		// running for newSrv to attach to.
+		detach := server.DetachAdoptions(old, newSrv)
+
 		applyLogSettings(newCfg)
 		if perfMon != nil {
 			perfMon.UpdateConfig(newCfg.Performance)
 		}
 
-		if err := old.Shutdown(shutdownTimeout); err != nil {
+		if err := old.ShutdownWithDetach(shutdownTimeout, detach); err != nil {
 			proxyLog.Warnf("error shutting down old server during reload: %v", err)
 		}
 		if storeChanged {
