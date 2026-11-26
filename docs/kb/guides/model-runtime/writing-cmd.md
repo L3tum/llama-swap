@@ -1,10 +1,10 @@
 ---
 title: Writing the cmd for a model
-summary: Minimal model config using cmd and ${PORT}, plus proxy, checkEndpoint loading progress, Docker, and llama-server's --jinja flag.
+summary: Minimal model config using cmd and ${PORT}, plus proxy, checkEndpoint loading progress, Docker (including adopt), and llama-server's --jinja flag.
 category: guides
-tags: [cmd, port, proxy, model-id, check-endpoint, health-check, loading-progress, tools, tool-calling, jinja, llama-server, minimal, configuration, getting-started, docker, container]
-config_keys: [models.*.cmd, models.*.proxy, models.*.checkEndpoint, models.*.env, startPort, healthCheckTimeout]
-updated: 2026-11-04
+tags: [cmd, port, proxy, model-id, check-endpoint, health-check, loading-progress, tools, tool-calling, jinja, llama-server, minimal, configuration, getting-started, docker, container, adopt, reload]
+config_keys: [models.*.cmd, models.*.proxy, models.*.checkEndpoint, models.*.env, models.*.adopt, models.*.cmdStop, startPort, healthCheckTimeout]
+updated: 2026-11-27
 ---
 
 # Writing the `cmd` for a model
@@ -152,6 +152,82 @@ tell llama-swap the port, point `checkEndpoint` at something that returns 200.
 
 If the upstream expects a different model name than your llama-swap ID, use
 `useModelName` to rewrite it on the way out.
+
+## Keeping containers alive across reloads (`adopt`)
+
+A config reload normally stops every running model and starts it again with
+the new config. For models started with `docker run` (or `podman run`), the
+container itself is disposable: the work that is expensive is the model
+loading into VRAM, and `docker stop` throws that away.
+
+`adopt: true` changes the reload behavior. When llama-swap starts up — on a
+fresh start or a reload — it inspects the container the model's `cmd` would
+create (by `--name`, or by the ID written to `--cidfile`). If that container
+is **running** and its spec matches the config (image, `-e` env vars, `-p`
+port bindings, `-v` volumes, and the entrypoint/command args when present in
+`cmd`), llama-swap attaches to it instead of running `cmd`. The attach is a
+`docker wait` on the container: the container's lifetime, not the client's,
+becomes the model's lifetime. On a reload the old server's docker client is
+killed *without* running `cmdStop`, so the container keeps serving.
+
+```yaml
+models:
+  qwen:
+    cmd: |
+      docker run --name ${MODEL_ID}
+      --init -p ${PORT}:8080 -v /models:/models
+      ghcr.io/ggml-org/llama.cpp:server
+      --model /models/qwen.gguf
+    proxy: "http://127.0.0.1:${PORT}"
+    cmdStop: docker stop ${MODEL_ID}
+    adopt: true
+```
+
+Set `cmdStop: docker stop ${MODEL_ID}` (or run with `--rm`) so an unload or
+a reload that changes the container's identity actually stops the container:
+without it, llama-swap only kills the `docker` client process, and the
+container keeps running with its VRAM.
+
+What goes wrong:
+
+- **The config fails to load** when `adopt: true` but `cmd` is not a
+  `docker run` / `podman run` command, or has neither `--name` nor
+  `--cidfile`. Fix the `cmd`, not the flag.
+- **No matching running container?** The model simply starts normally with
+  `cmd`. Adoption declines are logged with the reason
+  ("adoption declined: ..."); they never block startup.
+- **The config changed something the match checks** (image, port, env,
+  volume, args)? Adoption declines and the old server stops the container
+  via `cmdStop`; the model cold-starts in the container the new config
+  describes. This is deliberate: llama-swap never patches a running
+  container to fit a new config.
+- **`--rm` works fine** for the reload case: a reload never runs
+  `cmdStop`, so the container is not stopped or removed. It does mean an
+  unload (TTL or manual) removes the container, so the next request
+  cold-starts it — same as any `--rm` model today.
+- **The container's identity changed** (`--name` or `--cidfile`) between
+  reloads? The new server adopts the *new* identity, finds nothing, and
+  cold-starts. The old container keeps running unmanaged — nothing runs
+  `docker stop` on it unless the old server's `cmdStop` does — and it holds
+  its VRAM until you stop it.
+- **`${PID}` in `cmdStop` is the client's PID** for adopted models: once
+  attached, the tracked process is the `docker wait` client, not the
+  container. `kill ${PID}`-style stop commands kill the client; target the
+  container by name (`docker stop ${MODEL_ID}`) instead.
+- **The attach failed but the container is still running?** If the
+  container was already broken when llama-swap attached to it (crashed
+  app inside `--init`, failed model load), the attach health check times
+  out. llama-swap deliberately does *not* stop the container — it belongs
+  to whoever started it — so the container keeps running and keeps owning
+  its name: every subsequent start runs the model's `docker run` and
+  fails with "container name already in use" until you remove it.
+  Recovery is manual: `docker stop <name>` or `docker rm -f <name>`, then
+  the model cold-starts normally. llama-swap logs this situation with the
+  exact removal command.
+
+Adoption happens once, at server construction. After that the model behaves
+like any other: `ttl` unloads it by running `cmdStop` as usual, and manual
+unload is unchanged.
 
 ## Related
 

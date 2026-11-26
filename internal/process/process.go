@@ -99,3 +99,21 @@ type Process interface {
 	// never started; idempotent.
 	Close() error
 }
+
+// Detacher is implemented by processes that can be detached from: their
+// tracked child process is killed without running the model's stop command,
+// so the upstream (e.g. a docker container behind the `docker run` client)
+// keeps running for the next server generation to adopt.
+type Detacher interface {
+	// Detach kills the tracked child process without running CmdStop and
+	// without a graceful wait. It returns nil when the process is not
+	// running, so callers can detach unconditionally.
+	Detach() error
+}
+
+// Adopter is implemented by processes whose first start can be redirected
+// to attaching to an already-running upstream container instead of running
+// the model's start command. See ProcessCommand.AdoptContainer.
+type Adopter interface {
+	AdoptContainer(a Adoption)
+}

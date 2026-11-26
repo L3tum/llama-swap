@@ -2,15 +2,14 @@ package server
 
 import (
 	"context"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/dockerutil"
 	"github.com/mostlygeek/llama-swap/internal/perf"
 	psprocess "github.com/shirou/gopsutil/v4/process"
 )
@@ -31,8 +30,8 @@ type dockerPIDCache struct {
 }
 
 func (c *dockerPIDCache) rootPIDs(modelID string, procPID int, mc config.ModelConfig) []int {
-	refs := dockerContainerRefs(mc)
-	if len(refs) == 0 {
+	ref, binary := containerRefAndBinary(mc)
+	if ref == "" {
 		return nil
 	}
 
@@ -52,7 +51,7 @@ func (c *dockerPIDCache) rootPIDs(modelID string, procPID int, mc config.ModelCo
 		return pids
 	}
 
-	pids := inspectDockerRootPIDs(refs)
+	pids := inspectDockerRootPIDs(binary, []string{ref})
 	if len(pids) > 0 {
 		c.entries[key] = pids
 	}
@@ -74,8 +73,11 @@ func modelProcessVramMB(mc config.ModelConfig, procPID int, procStats []perf.Gpu
 		return 0
 	}
 
+	ref, binary := containerRefAndBinary(mc)
 	roots := []int{procPID}
-	roots = append(roots, inspectDockerRootPIDs(dockerContainerRefs(mc))...)
+	if ref != "" {
+		roots = append(roots, inspectDockerRootPIDs(binary, []string{ref})...)
+	}
 	return gpuProcessVramMB(roots, procStats)
 }
 
@@ -141,7 +143,7 @@ func defaultProcessParentPID(pid int) (int, error) {
 	return int(ppid), err
 }
 
-func inspectDockerRootPIDs(refs []string) []int {
+func inspectDockerRootPIDs(binary string, refs []string) []int {
 	if len(refs) == 0 {
 		return nil
 	}
@@ -149,7 +151,7 @@ func inspectDockerRootPIDs(refs []string) []int {
 	pids := make([]int, 0, len(refs))
 	seen := make(map[int]struct{}, len(refs))
 	for _, ref := range refs {
-		pid, err := dockerInspectContainerPID(ref)
+		pid, err := dockerInspectContainerPID(binary, ref)
 		if err != nil || pid <= 0 {
 			continue
 		}
@@ -162,122 +164,29 @@ func inspectDockerRootPIDs(refs []string) []int {
 	return pids
 }
 
-func dockerContainerRefs(mc config.ModelConfig) []string {
-	args, err := mc.SanitizedCommand()
-	if err != nil || len(args) == 0 || filepath.Base(args[0]) != "docker" {
-		return nil
-	}
-
-	runIdx := -1
-	for i := 1; i < len(args); i++ {
-		if args[i] == "run" {
-			runIdx = i
-			break
-		}
-	}
-	if runIdx == -1 {
-		return nil
-	}
-
-	refs := make([]string, 0, 2)
-	for i := runIdx + 1; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			break
-		}
-		if !strings.HasPrefix(arg, "-") || arg == "-" {
-			break
-		}
-
-		opt, _, hasValue := strings.Cut(arg, "=")
-		switch {
-		case opt == "--name" && hasValue:
-			refs = append(refs, strings.TrimPrefix(arg, "--name="))
-		case opt == "--cidfile" && hasValue:
-			refs = append(refs, readDockerCIDFile(strings.TrimPrefix(arg, "--cidfile=")))
-		case arg == "--name" && i+1 < len(args):
-			refs = append(refs, args[i+1])
-			i++
-		case arg == "--cidfile" && i+1 < len(args):
-			refs = append(refs, readDockerCIDFile(args[i+1]))
-			i++
-		case dockerRunOptionTakesValue(opt) && !hasValue && i+1 < len(args):
-			i++
-		}
-	}
-
-	out := refs[:0]
-	for _, ref := range refs {
-		ref = strings.TrimSpace(ref)
-		if ref != "" {
-			out = append(out, ref)
-		}
-	}
-	return out
-}
-
-func dockerRunOptionTakesValue(opt string) bool {
-	switch opt {
-	case "-a", "--attach",
-		"--add-host",
-		"--annotation",
-		"--blkio-weight",
-		"--blkio-weight-device",
-		"--cap-add", "--cap-drop",
-		"--cgroup-parent",
-		"--cpu-period", "--cpu-quota", "--cpu-rt-period", "--cpu-rt-runtime", "--cpu-shares", "-c", "--cpus", "--cpuset-cpus", "--cpuset-mems",
-		"--device", "--device-cgroup-rule", "--device-read-bps", "--device-read-iops", "--device-write-bps", "--device-write-iops",
-		"--dns", "--dns-option", "--dns-search",
-		"--domainname",
-		"--entrypoint",
-		"-e", "--env", "--env-file",
-		"--expose",
-		"--gpus",
-		"--group-add",
-		"-h", "--hostname",
-		"--health-cmd", "--health-interval", "--health-retries", "--health-start-interval", "--health-start-period", "--health-timeout",
-		"--ip", "--ip6", "--ipc",
-		"--isolation",
-		"--kernel-memory",
-		"-l", "--label", "--label-file",
-		"--link", "--link-local-ip", "--log-driver", "--log-opt",
-		"--mac-address",
-		"-m", "--memory", "--memory-reservation", "--memory-swap", "--memory-swappiness",
-		"--mount",
-		"--name",
-		"--network", "--network-alias",
-		"--oom-score-adj",
-		"--pid",
-		"--pids-limit",
-		"--platform",
-		"-p", "--publish",
-		"--pull",
-		"--restart",
-		"--runtime",
-		"--security-opt", "--shm-size", "--stop-signal", "--stop-timeout", "--storage-opt", "--sysctl",
-		"--tmpfs",
-		"--ulimit", "-u", "--user", "--userns", "--uts",
-		"-v", "--volume", "--volume-driver", "--volumes-from",
-		"-w", "--workdir":
-		return true
-	default:
-		return false
-	}
-}
-
-func readDockerCIDFile(path string) string {
-	b, err := os.ReadFile(path)
+// containerRefAndBinary reports the container name or ID a docker/podman
+// run command starts, plus the runtime binary that created it (needed to
+// attribute GPU processes to the model that owns the container and to
+// inspect it with the same runtime). --name wins over --cidfile when
+// both are present. Returns "" for both when the cmd is not a
+// docker/podman run command or names no container.
+func containerRefAndBinary(mc config.ModelConfig) (ref, binary string) {
+	spec, err := dockerutil.ParseRun(mc.Cmd)
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return strings.TrimSpace(string(b))
+	ref, err = spec.ContainerRef()
+	if err != nil {
+		return "", ""
+	}
+	return ref, spec.Binary
 }
 
-func defaultDockerInspectContainerPID(ref string) (int, error) {
+func defaultDockerInspectContainerPID(binary, ref string) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	out, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.State.Pid}}", ref).Output()
+	out, err := exec.CommandContext(ctx, binary, "inspect", "--format", "{{.State.Pid}}", ref).Output()
 	if err != nil {
 		return 0, err
 	}

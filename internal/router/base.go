@@ -21,6 +21,10 @@ import (
 type shutdownReq struct {
 	timeout time.Duration
 	respond chan error
+	// detach lists model IDs whose process is detached instead of stopped:
+	// the tracked child is killed without running CmdStop, so the upstream
+	// (e.g. a docker container) keeps running for the next server generation.
+	detach map[string]bool
 }
 
 type unloadReq struct {
@@ -381,6 +385,21 @@ func (b *baseRouter) handleShutdown(req shutdownReq) {
 		wg.Add(1)
 		go func(id string, p process.Process) {
 			defer wg.Done()
+			// Detached models keep their upstream running: the tracked child
+			// (e.g. the local `docker run` client) is killed without running
+			// CmdStop, so the container survives for the new server generation
+			// to adopt.
+			if req.detach[id] {
+				if d, ok := p.(process.Detacher); ok {
+					if err := d.Detach(); err != nil {
+						// Detach is best effort: fall through to a regular
+						// stop when it fails.
+						b.logger.Warnf("%s failed to detach process %s: %v", b.name, id, err)
+					} else {
+						return
+					}
+				}
+			}
 			if err := p.Stop(stopTimeout); err != nil {
 				b.logger.Warnf("%s failed to stop process %s: %v", b.name, id, err)
 			}
@@ -655,10 +674,23 @@ func (b *baseRouter) LoadBlocked(modelID string) bool {
 }
 
 func (b *baseRouter) Shutdown(timeout time.Duration) error {
+	return b.ShutdownWithDetach(timeout, nil)
+}
+
+// ShutdownWithDetach is like Shutdown, but the named models are detached
+// instead of stopped: their tracked child process is killed without running
+// CmdStop, so the upstream (e.g. a docker container) keeps running for the
+// next server generation to adopt. Unknown or non-detachable models are
+// stopped the usual way.
+func (b *baseRouter) ShutdownWithDetach(timeout time.Duration, detach []string) error {
 	if !b.shuttingDown.CompareAndSwap(false, true) {
 		return fmt.Errorf("%s shutdown already in progress", b.name)
 	}
-	req := shutdownReq{timeout: timeout, respond: make(chan error, 1)}
+	set := make(map[string]bool, len(detach))
+	for _, id := range detach {
+		set[id] = true
+	}
+	req := shutdownReq{timeout: timeout, detach: set, respond: make(chan error, 1)}
 	select {
 	case b.shutdownCh <- req:
 	case <-b.runDone:

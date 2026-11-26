@@ -81,8 +81,12 @@ type fakeProcess struct {
 	// Stop calls can be in flight simultaneously.
 	stopBlock chan struct{}
 
-	runCalls     atomic.Int32
-	stopCalls    atomic.Int32
+	runCalls    atomic.Int32
+	stopCalls   atomic.Int32
+	detachCalls atomic.Int32
+	// detachErr, when set, is returned by Detach so tests can exercise
+	// the router's Stop fallback on detach failure.
+	detachErr    error
 	closeCalls   atomic.Int32
 	serveCalls   atomic.Int32
 	stopTimeouts []time.Duration
@@ -226,6 +230,15 @@ func (f *fakeProcess) Stop(timeout time.Duration) error {
 		close(f.stopCh)
 	}
 	return nil
+}
+
+// Detach records the call and does not change state; the real
+// ProcessCommand.Detach tears its child down, but router tests only observe
+// the dispatch decision. If detachErr is set it is returned so tests can
+// exercise the router's Stop fallback.
+func (f *fakeProcess) Detach() error {
+	f.detachCalls.Add(1)
+	return f.detachErr
 }
 
 func (f *fakeProcess) lastStopTimeout() time.Duration {

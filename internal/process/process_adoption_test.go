@@ -1,0 +1,462 @@
+package process
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mostlygeek/llama-swap/internal/config"
+)
+
+// writeFakeDocker writes a shell script that records its arguments and then
+// stays alive (like `docker wait` against a running container), killing
+// itself on SIGTERM.
+func writeFakeDocker(t *testing.T, argsFile string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker script requires POSIX sh")
+	}
+	fake := filepath.Join(t.TempDir(), "docker")
+	script := fmt.Sprintf(`#!/bin/sh
+printf "%%s " "$@" > %q
+trap 'exit 0' TERM
+while :; do sleep 0.2; done
+`, argsFile)
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake docker: %v", err)
+	}
+	return fake
+}
+
+// writeFakeDockerBehavior writes a `docker` script that appends one argv
+// line per invocation to argsFile. The `wait` subcommand either exits with
+// waitExitCode after waitExitAfter (emulating the container dying) or
+// stays alive until SIGTERM (emulating a running container). The `run`
+// subcommand stays alive until SIGTERM.
+func writeFakeDockerBehavior(t *testing.T, argsFile string, waitExitAfter time.Duration, waitExitCode int) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker script requires POSIX sh")
+	}
+	fake := filepath.Join(t.TempDir(), "docker")
+	var waitBranch string
+	if waitExitAfter > 0 {
+		// Fractional seconds are fine with GNU sleep; the value comes from
+		// a test constant, not user input.
+		waitBranch = fmt.Sprintf("sleep %v; exit %d\n", waitExitAfter.Seconds(), waitExitCode)
+	} else {
+		waitBranch = "trap 'exit 0' TERM\nwhile :; do sleep 0.2; done\nexit 0\n"
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+# echo joins argv with single spaces, one line per invocation.
+echo "$@" >> %q
+if [ "$1" = "wait" ]; then
+%s
+fi
+trap 'exit 0' TERM
+while :; do sleep 0.2; done
+`, argsFile, waitBranch)
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake docker: %v", err)
+	}
+	return fake
+}
+
+// TestProcessCommand_AdoptContainer verifies that an armed adoption start
+// runs `<binary> wait <ref>` instead of the model cmd, and that the
+// substitution is one-shot: the start after a stop uses the real cmd.
+func TestProcessCommand_AdoptContainer(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "docker.args")
+	fakeDocker := writeFakeDocker(t, argsFile)
+
+	secondCmdMarker := filepath.Join(dir, "real-cmd-ran")
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:           fmt.Sprintf("sh -c 'touch %s; sleep 30'", secondCmdMarker),
+		Proxy:         "http://127.0.0.1:1",
+		CheckEndpoint: "none",
+	})
+
+	p.AdoptContainer(Adoption{Binary: fakeDocker, Ref: "container-1"})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.EnsureReady(ctx, testStartTimeout); err != nil {
+		t.Fatalf("EnsureReady: %v", err)
+	}
+	t.Cleanup(func() { p.Stop(testStopTimeout) }) //nolint: errcheck
+
+	// The fake docker is a shell script, so give it a moment to write its
+	// arguments file after cmd.Start() returned.
+	var got []byte
+	var err error
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got, err = os.ReadFile(argsFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fake docker never ran: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// $@ excludes the script's own path, so this is exactly argv[1:].
+	wantArgs := "wait container-1"
+	if strings.TrimSpace(string(got)) != wantArgs {
+		t.Errorf("tracked command args = %q, want %q", strings.TrimSpace(string(got)), wantArgs)
+	}
+	if _, err := os.Stat(secondCmdMarker); !os.IsNotExist(err) {
+		t.Errorf("original cmd ran during adoption start")
+	}
+
+	// Stop and start again: the one-shot flag is spent, so the real cmd
+	// must run this time.
+	if err := p.Stop(testStopTimeout); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	waitForState(t, p, StateStopped)
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel2()
+	if err := p.EnsureReady(ctx2, testStartTimeout); err != nil {
+		t.Fatalf("EnsureReady (second start): %v", err)
+	}
+	t.Cleanup(func() { p.Stop(testStopTimeout) }) //nolint: errcheck
+
+	// Poll for the marker: the real cmd is a shell script that needs a
+	// moment after cmd.Start() to get to its touch.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(secondCmdMarker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("real cmd did not run on the second start (marker missing)")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestProcessCommand_Detach verifies that Detach kills the tracked child
+// without running CmdStop and without a graceful wait.
+func TestProcessCommand_Detach(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses the POSIX sleep command")
+	}
+	dir := t.TempDir()
+	cmdStopMarker := filepath.Join(dir, "cmdstop-ran")
+
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:           "sleep 60",
+		CmdStop:       fmt.Sprintf("touch %s", cmdStopMarker),
+		Proxy:         "http://127.0.0.1:1",
+		CheckEndpoint: "none",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.EnsureReady(ctx, testStartTimeout); err != nil {
+		t.Fatalf("EnsureReady: %v", err)
+	}
+
+	if err := p.Detach(); err != nil {
+		t.Fatalf("Detach: %v", err)
+	}
+
+	waitForState(t, p, StateStopped)
+	if _, err := os.Stat(cmdStopMarker); !os.IsNotExist(err) {
+		t.Errorf("CmdStop ran; Detach must skip it")
+	}
+
+	// Detach on a stopped process is a no-op that returns nil, so callers
+	// can detach unconditionally.
+	if err := p.Detach(); err != nil {
+		t.Fatalf("Detach on stopped process: %v", err)
+	}
+}
+
+// TestProcessCommand_AdoptedStopRunsCmdStop verifies that regular unload
+// semantics are unchanged for an adopted process: Stop() runs the configured
+// CmdStop (which stops the container), and the tracked `docker wait` child
+// exits with it.
+func TestProcessCommand_AdoptedStopRunsCmdStop(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "docker.args")
+	fakeDocker := writeFakeDocker(t, argsFile)
+
+	cmdStopMarker := filepath.Join(dir, "cmdstop-ran")
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:           "docker run --name m1 -p 5800:8080 image",
+		CmdStop:       fmt.Sprintf("touch %s", cmdStopMarker),
+		Proxy:         "http://127.0.0.1:1",
+		CheckEndpoint: "none",
+	})
+
+	p.AdoptContainer(Adoption{Binary: fakeDocker, Ref: "m1"})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.EnsureReady(ctx, testStartTimeout); err != nil {
+		t.Fatalf("EnsureReady: %v", err)
+	}
+
+	if err := p.Stop(testStopTimeout); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	waitForState(t, p, StateStopped)
+
+	if _, err := os.Stat(cmdStopMarker); err != nil {
+		t.Errorf("CmdStop did not run on a regular Stop of an adopted process: %v", err)
+	}
+	// Poll for the argv file: the fake docker is a shell script.
+	var got []byte
+	var err error
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got, err = os.ReadFile(argsFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fake docker never ran: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if strings.TrimSpace(string(got)) != "wait m1" {
+		t.Errorf("tracked command args = %q, want %q", strings.TrimSpace(string(got)), "wait m1")
+	}
+}
+
+// TestProcessCommand_DetachInterruptsInFlightStart is the regression test
+// for the reload stall: Detaching a process whose start is still in
+// flight (state Starting) must not wait for the start to settle. A model
+// load that keeps reporting progress extends the health-check deadline
+// indefinitely, so waiting would block the old-server shutdown — and with
+// it the whole reload — for as long as the load lasts.
+func TestProcessCommand_DetachInterruptsInFlightStart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses the POSIX sleep command")
+	}
+	dir := t.TempDir()
+	cmdStopMarker := filepath.Join(dir, "cmdstop-ran")
+	port := getFreePort(t)
+
+	p := newProcessCommand(t, config.ModelConfig{
+		// Long-lived child; the health check against the dead port never
+		// passes, so the start stays in flight until its deadline.
+		Cmd:           "sleep 300",
+		CmdStop:       fmt.Sprintf("touch %s", cmdStopMarker),
+		Proxy:         fmt.Sprintf("http://127.0.0.1:%d", port),
+		CheckEndpoint: "/",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go func() { _ = p.EnsureReady(ctx, 60*time.Second) }()
+
+	waitForState(t, p, StateStarting)
+	// Let doStart get past its initial 250ms delay into the health-check
+	// loop, i.e. into the inner select that parks the run loop.
+	time.Sleep(600 * time.Millisecond)
+
+	start := time.Now()
+	if err := p.Detach(); err != nil {
+		t.Fatalf("Detach: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 5*time.Second {
+		t.Errorf("Detach took %v; it must not wait for the in-flight start to settle", elapsed)
+	}
+
+	waitForState(t, p, StateStopped)
+	if _, err := os.Stat(cmdStopMarker); !os.IsNotExist(err) {
+		t.Error("CmdStop ran; Detach must skip it")
+	}
+}
+
+// TestProcessCommand_AdoptedHealthTimeoutSkipsCmdStop pins the attach-failure
+// guardrail: when the attach to an adopted container times out its health
+// check, only the local `docker wait` client dies. The container belongs to
+// the previous server generation (or the user), so running CmdStop would
+// destroy an in-flight load that llama-swap does not own.
+func TestProcessCommand_AdoptedHealthTimeoutSkipsCmdStop(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "docker.args")
+	fakeDocker := writeFakeDockerBehavior(t, argsFile, 0, 0) // wait stays alive
+
+	cmdStopMarker := filepath.Join(dir, "cmdstop-ran")
+	port := getFreePort(t)
+
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:           "docker run --name m1 -p 5800:8080 image",
+		CmdStop:       fmt.Sprintf("touch %s", cmdStopMarker),
+		Proxy:         fmt.Sprintf("http://127.0.0.1:%d", port),
+		CheckEndpoint: "/",
+	})
+
+	p.AdoptContainer(Adoption{Binary: fakeDocker, Ref: "m1"})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// 2s deadline against a dead port: no progress, so it is never
+	// extended. The start must fail with a health-check timeout in about
+	// 2.5s.
+	err := p.EnsureReady(ctx, 2*time.Second)
+	if err == nil {
+		t.Fatalf("EnsureReady succeeded; want health check timeout")
+	}
+	if !strings.Contains(err.Error(), "health check timed out") {
+		t.Fatalf("EnsureReady error = %v, want health check timeout", err)
+	}
+
+	waitForState(t, p, StateStopped)
+	if _, err := os.Stat(cmdStopMarker); !os.IsNotExist(err) {
+		t.Error("CmdStop ran on an adopted start failure; the container is not this start's to stop")
+	}
+}
+
+// TestProcessCommand_AdoptFallbackAfterWaitExit verifies that a failed
+// attach (the `docker wait` client exits immediately) consumes the one-shot
+// adoption flag exactly like any start: the next start runs the real cmd.
+func TestProcessCommand_AdoptFallbackAfterWaitExit(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "docker.args")
+	// `wait` exits 1 immediately (the container "died" before attach);
+	// `run` stays alive until SIGTERM.
+	fakeDocker := writeFakeDockerBehavior(t, argsFile, 200*time.Millisecond, 1)
+	// The second start runs the model cmd verbatim (`docker run ...`), so
+	// the fake docker must resolve from PATH.
+	t.Setenv("PATH", filepath.Dir(fakeDocker)+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	port := getFreePort(t)
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:           "docker run --name m1 -p 5800:8080 image",
+		Proxy:         fmt.Sprintf("http://127.0.0.1:%d", port),
+		CheckEndpoint: "none",
+	})
+
+	p.AdoptContainer(Adoption{Binary: fakeDocker, Ref: "m1"})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// The adoption start reports ready (no health check configured) and the
+	// dying `docker wait` client then drops the process back to Stopped.
+	if err := p.EnsureReady(ctx, testStartTimeout); err != nil {
+		t.Fatalf("EnsureReady (adoption start): %v", err)
+	}
+	waitForState(t, p, StateStopped)
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel2()
+	if err := p.EnsureReady(ctx2, testStartTimeout); err != nil {
+		t.Fatalf("EnsureReady (second start): %v", err)
+	}
+	t.Cleanup(func() { p.Stop(testStopTimeout) }) //nolint: errcheck
+	waitForState(t, p, StateReady)
+
+	deadline := time.Now().Add(5 * time.Second)
+	var lines []string
+	for {
+		got, err := os.ReadFile(argsFile)
+		if err == nil {
+			lines = strings.Split(strings.TrimSpace(string(got)), "\n")
+			if len(lines) >= 2 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected two fake docker invocations, got %q", lines)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if lines[0] != "wait m1" {
+		t.Errorf("first invocation = %q, want \"wait m1\"", lines[0])
+	}
+	if lines[1] != "run --name m1 -p 5800:8080 image" {
+		t.Errorf("second invocation = %q, want the real docker run cmd", lines[1])
+	}
+}
+
+// TestProcessCommand_AdoptedContainerDeath verifies that a container dying
+// while attached is detected through the `docker wait` client exiting, the
+// same way an upstream process death is detected for non-container models.
+func TestProcessCommand_AdoptedContainerDeath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker script requires POSIX sh")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "docker.args")
+	// `wait` stays alive for about half a second, then exits 0 — the
+	// container "died".
+	fakeDocker := writeFakeDockerBehavior(t, argsFile, 500*time.Millisecond, 0)
+
+	port := getFreePort(t)
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:           "docker run --name m1 -p 5800:8080 image",
+		Proxy:         fmt.Sprintf("http://127.0.0.1:%d", port),
+		CheckEndpoint: "none",
+	})
+
+	p.AdoptContainer(Adoption{Binary: fakeDocker, Ref: "m1"})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.EnsureReady(ctx, testStartTimeout); err != nil {
+		t.Fatalf("EnsureReady: %v", err)
+	}
+	if p.State() != StateReady {
+		t.Fatalf("state after attach = %s, want Ready", p.State())
+	}
+
+	// The container dies shortly after the attach; the process must end up
+	// Stopped rather than Ready forever.
+	waitForState(t, p, StateStopped)
+}
+
+// TestProcessCommand_AdoptContainer_BindsToContainerID verifies that when
+// the plan supplies a container ID, the attach binds to that ID instead of
+// the --name reference: container IDs are never reused, so a different
+// container that later reuses the name cannot be attached by mistake.
+func TestProcessCommand_AdoptContainer_BindsToContainerID(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "docker.args")
+	fakeDocker := writeFakeDocker(t, argsFile)
+
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:           "docker run --name m1 -p 5800:8080 image",
+		Proxy:         "http://127.0.0.1:1",
+		CheckEndpoint: "none",
+	})
+
+	p.AdoptContainer(Adoption{Binary: fakeDocker, Ref: "m1", ContainerID: "abc123"})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.EnsureReady(ctx, testStartTimeout); err != nil {
+		t.Fatalf("EnsureReady: %v", err)
+	}
+	t.Cleanup(func() { p.Stop(testStopTimeout) }) //nolint: errcheck
+
+	// The fake docker is a shell script, so give it a moment to write its
+	// arguments file after cmd.Start() returned.
+	var got []byte
+	var err error
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got, err = os.ReadFile(argsFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fake docker never ran: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// $@ excludes the script's own path, so this is exactly argv[1:].
+	if strings.TrimSpace(string(got)) != "wait abc123" {
+		t.Errorf("tracked command args = %q, want %q (attach must bind to the ID, not the name)", strings.TrimSpace(string(got)), "wait abc123")
+	}
+}
