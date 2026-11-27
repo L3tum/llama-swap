@@ -22,12 +22,13 @@ FROM golang:1.27.4-alpine AS go-builder
 
 # Install build dependencies: npm for Svelte UI, git for module resolution,
 # make for the build system, musl-dev for static linking.
+# GNU tar; BusyBox tar can't do --null
 RUN apk add --no-cache \
     npm \
     git \
     make \
     musl-dev \
-    tar \          # <-- GNU tar; BusyBox tar can't do --null
+    tar \
     && rm -rf /var/cache/apk/*
 
 WORKDIR /app
