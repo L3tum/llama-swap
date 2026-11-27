@@ -27,6 +27,7 @@ RUN apk add --no-cache \
     git \
     make \
     musl-dev \
+    tar \          # <-- GNU tar; BusyBox tar can't do --null
     && rm -rf /var/cache/apk/*
 
 WORKDIR /app
