@@ -550,7 +550,11 @@ func main() {
 				if remaining <= 0 {
 					remaining = time.Millisecond
 				}
-				if err := srv.Shutdown(remaining); err != nil {
+				// Adopt-enabled models detach instead of stop: their
+				// docker/podman client is killed without running cmdStop, so
+				// the upstream container keeps running for the next startup
+				// to adopt (see Server.AdoptModelIDs).
+				if err := srv.ShutdownWithDetach(remaining, srv.AdoptModelIDs()); err != nil {
 					proxyLog.Warnf("router shutdown error: %v", err)
 				}
 

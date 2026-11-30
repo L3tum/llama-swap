@@ -747,9 +747,12 @@ models:
     #   the entrypoint and command args
     # - cmd must be a docker run or podman run command with --name or
     #   --cidfile; the configuration fails to load otherwise
-    # - keeps containers alive across config reloads: on reload the old
-    #   server's docker/podman client is killed without running cmdStop and
-    #   the new server attaches to the same container
+    # - keeps containers alive across config reloads and llama-swap
+    #   restarts: on reload the old server's docker/podman client is killed
+    #   without running cmdStop and the new server attaches to the same
+    #   container; on llama-swap shutdown the client is killed the same
+    #   way, so the next startup adopts the still-running container instead
+    #   of cold-starting the model
     # - when no matching running container exists, the model starts normally
     adopt: true
 

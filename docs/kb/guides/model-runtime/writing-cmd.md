@@ -4,7 +4,7 @@ summary: Minimal model config using cmd and ${PORT}, plus proxy, checkEndpoint l
 category: guides
 tags: [cmd, port, proxy, model-id, check-endpoint, health-check, loading-progress, tools, tool-calling, jinja, llama-server, minimal, configuration, getting-started, docker, container, adopt, reload]
 config_keys: [models.*.cmd, models.*.proxy, models.*.checkEndpoint, models.*.env, models.*.adopt, models.*.cmdStop, startPort, healthCheckTimeout]
-updated: 2026-11-27
+updated: 2026-11-30
 ---
 
 # Writing the `cmd` for a model
@@ -153,7 +153,7 @@ tell llama-swap the port, point `checkEndpoint` at something that returns 200.
 If the upstream expects a different model name than your llama-swap ID, use
 `useModelName` to rewrite it on the way out.
 
-## Keeping containers alive across reloads (`adopt`)
+## Keeping containers alive across reloads and restarts (`adopt`)
 
 A config reload normally stops every running model and starts it again with
 the new config. For models started with `docker run` (or `podman run`), the
@@ -168,7 +168,11 @@ port bindings, `-v` volumes, and the entrypoint/command args when present in
 `cmd`), llama-swap attaches to it instead of running `cmd`. The attach is a
 `docker wait` on the container: the container's lifetime, not the client's,
 becomes the model's lifetime. On a reload the old server's docker client is
-killed *without* running `cmdStop`, so the container keeps serving.
+killed *without* running `cmdStop`, so the container keeps serving. The same
+applies when llama-swap itself shuts down (Ctrl-C or SIGTERM): adopt-enabled
+models are detached instead of stopped, so the container keeps running and
+the next startup adopts it — a restart attaches to the still-serving
+container in about a second instead of cold-starting the model.
 
 ```yaml
 models:
@@ -196,6 +200,11 @@ What goes wrong:
 - **No matching running container?** The model simply starts normally with
   `cmd`. Adoption declines are logged with the reason
   ("adoption declined: ..."); they never block startup.
+- **The container keeps running after llama-swap exits.** On llama-swap
+  shutdown, adopt-enabled models are detached — `cmdStop` is not run — so
+  the container keeps holding its VRAM until the next startup adopts it or
+  you stop it yourself (`docker stop ${MODEL_ID}`). If you want llama-swap
+  exiting to unload the model, drop `adopt: true`.
 - **The config changed something the match checks** (image, port, env,
   volume, args)? Adoption declines and the old server stops the container
   via `cmdStop`; the model cold-starts in the container the new config
@@ -227,7 +236,9 @@ What goes wrong:
 
 Adoption happens once, at server construction. After that the model behaves
 like any other: `ttl` unloads it by running `cmdStop` as usual, and manual
-unload is unchanged.
+unload is unchanged — the only exception being llama-swap's own shutdown,
+which detaches adopt-enabled models (no `cmdStop`) so the next startup can
+adopt the still-running container.
 
 ## Related
 

@@ -722,6 +722,23 @@ func (s *Server) ShutdownWithDetach(timeout time.Duration, detach []string) erro
 	return s.shutdownWith(timeout, detach)
 }
 
+// AdoptModelIDs returns the IDs of the models configured with adopt: true,
+// sorted for stable output. llama-swap's shutdown path passes this list to
+// ShutdownWithDetach so adopt-enabled models are detached instead of
+// stopped: their docker/podman client is killed without running cmdStop,
+// so the upstream container keeps running across llama-swap's own shutdown
+// and the next startup adopts it instead of cold-starting the model.
+func (s *Server) AdoptModelIDs() []string {
+	ids := make([]string, 0, len(s.cfg.Models))
+	for id, mc := range s.cfg.Models {
+		if mc.Adopt {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
 func (s *Server) shutdownWith(timeout time.Duration, detach []string) error {
 	if !s.shuttingDown.CompareAndSwap(false, true) {
 		return nil

@@ -266,6 +266,103 @@ func TestServer_NewAppliesAdoption(t *testing.T) {
 	}
 }
 
+// TestServer_AdoptModelIDs verifies that the shutdown detach set is exactly
+// the models configured with adopt: true, sorted for stable output.
+func TestServer_AdoptModelIDs(t *testing.T) {
+	s := &Server{cfg: config.Config{Models: map[string]config.ModelConfig{
+		"a": {Adopt: true},
+		"b": {Adopt: false},
+		"c": {Adopt: true},
+		"d": {},
+	}}}
+	if got, want := s.AdoptModelIDs(), []string{"a", "c"}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("AdoptModelIDs = %v, want %v", got, want)
+	}
+	if got := (&Server{}).AdoptModelIDs(); len(got) != 0 {
+		t.Errorf("AdoptModelIDs with no models = %v, want empty", got)
+	}
+}
+
+// TestServer_ShutdownDetachesAdoptModels verifies the restart-adoption flow:
+// shutting the server down with the adopt-enabled models in the detach list
+// kills the tracked docker client without running cmdStop, so the container
+// keeps running for the next startup to adopt.
+func TestServer_ShutdownDetachesAdoptModels(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker script requires POSIX sh")
+	}
+	dir := t.TempDir()
+	running := `[{"Id":"abc123","Name":"/m1","Config":{"Image":"img:latest","Env":[],"Entrypoint":null,"Cmd":[]},"State":{"Status":"running","Pid":1},"HostConfig":{"PortBindings":{"8080/tcp":[{"HostIp":"","HostPort":"5800"}]},"Binds":[]}}]`
+	fakeDockerScript(t, dir, map[string]string{"m1": running})
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfg := config.Config{HealthCheckTimeout: 15}
+	cfg.Routing.Router.Use = "group"
+	cfg.Routing.Router.Settings.Groups = map[string]config.GroupConfig{
+		"g1": {Members: []string{"m1"}},
+	}
+	cfg.Models = map[string]config.ModelConfig{
+		"m1": {
+			Cmd:           "docker run --name m1 -p 5800:8080 img:latest",
+			Adopt:         true,
+			CmdStop:       "docker stop m1",
+			Proxy:         "http://127.0.0.1:5800",
+			CheckEndpoint: "none",
+		},
+	}
+
+	discard := logmon.NewGroup(io.Discard, true, true, true)
+	st, err := sqlite.New("", "")
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	defer st.Close()
+
+	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Wait for the eager attach to bring the model to StateReady.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if s.local.GetProcess("m1").State() == process.StateReady {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("model never became ready: %s", s.local.GetProcess("m1").State())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// The llama-swap shutdown path: detach exactly the adopt-enabled models.
+	if ids := s.AdoptModelIDs(); len(ids) != 1 || ids[0] != "m1" {
+		t.Fatalf("AdoptModelIDs = %v, want [m1]", ids)
+	}
+	if err := s.ShutdownWithDetach(time.Second, s.AdoptModelIDs()); err != nil {
+		t.Fatalf("ShutdownWithDetach: %v", err)
+	}
+	// The process is torn down: Stopped if the run loop handled the detach
+	// before procCtx cancellation, Shutdown once the (post-detach)
+	// procCtx cancel is observed — same sequence the reload path uses.
+	if got := s.local.GetProcess("m1").State(); got != process.StateStopped && got != process.StateShutdown {
+		t.Errorf("model state after shutdown = %s, want Stopped or Shutdown (process torn down)", got)
+	}
+
+	// The fake docker's argv log shows the wait attach and never cmdStop:
+	// the client was detached, the container is expected to keep running.
+	got := waitForDockerLog(t, filepath.Join(dir, "docker.argv"), "wait abc123", 5*time.Second)
+	if got == nil {
+		t.Fatalf("fake docker never ran")
+	}
+	if strings.Contains(string(got), "stop m1") {
+		t.Errorf("cmdStop ran during detach shutdown: %q", string(got))
+	}
+	if !strings.Contains(string(got), "wait abc123") {
+		t.Errorf("docker wait attach never ran: %q", string(got))
+	}
+}
+
 // TestServer_NewAppliesAdoptionSkipsEagerAttachWhenPaused verifies the pause
 // gate: starting up while inference is paused must not start adopted models
 // eagerly (a reload while paused must not start models either — same code
