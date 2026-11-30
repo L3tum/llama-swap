@@ -331,7 +331,7 @@ Almost all configuration settings are optional and can be added one step at a ti
   - `aliases` to use familiar model names (e.g., "gpt-4o-mini")
   - `env` to pass custom environment variables to inference servers
   - `cmdStop` gracefully stop Docker/Podman containers
-  - `adopt` attach to an already-running Docker/Podman container instead of re-running `cmd`
+  - `adopt` attach to an existing Docker/Podman container (starting it if needed) instead of re-running `cmd`
   - `useModelName` to override model names sent to upstream servers
   - `${PORT}` automatic port variables for dynamic port assignment
   - `filters` rewrite parts of requests before sending to the upstream server

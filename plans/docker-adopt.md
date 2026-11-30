@@ -11,6 +11,20 @@ Status: FINAL (all user decisions incorporated)
 > without `cmdStop`) so the container keeps running for the next startup to
 > adopt. Unloads (TTL/manual) and reloads are unchanged. See
 > `docs/kb/guides/model-runtime/writing-cmd.md`.
+>
+> **Superseded (2026-11-30): "running"-only adoption.** This plan decided
+> to attach only to containers whose inspect state is "running". That
+> leaves the force-restart case broken: a host reboot or daemon restart
+> leaves a previously-running container "exited" (exit code 255 — moby
+> `daemon/daemon.go` startup restore + `container/state.go StateString`),
+> and a fresh `docker run --name <id>` then fails with "container name
+> already in use", so the model cannot start at all until the stale
+> container is removed by hand. Adoption now also accepts containers in
+> state "exited" or "created" whose spec matches, with the attach running
+> `<binary> start <id>` before `<binary> wait <id>` (idempotent: `docker
+> start` succeeds as a no-op on an already-running container). `--rm`
+> containers never reach this branch: the daemon removes them at its
+> startup, so the model cold-starts instead.
 
 ## Implementation notes (post-review fixes)
 

@@ -90,7 +90,9 @@ func TestServer_ShutdownWithDetach_DetachesNamedModels(t *testing.T) {
 // invocation (one argv line) to dir/docker.argv, answers
 // `inspect --format json <ref>` with the canned JSON for refs present in
 // containers (failing with docker's "No such container" message otherwise),
-// and emulates `docker wait <ref>` by staying alive until SIGTERM.
+// answers `start <ref>` with success (like docker's no-op-on-running
+// semantics), and emulates `docker wait <ref>` by staying alive until
+// SIGTERM.
 func fakeDockerScript(t *testing.T, dir string, containers map[string]string) {
 	t.Helper()
 	var cases strings.Builder
@@ -99,6 +101,9 @@ func fakeDockerScript(t *testing.T, dir string, containers map[string]string) {
 	}
 	script := fmt.Sprintf(`#!/bin/sh
 echo "$@" >> %q
+if [ "$1" = "start" ]; then
+	exit 0
+fi
 if [ "$1" = "wait" ]; then
 	trap 'exit 0' TERM
 	while :; do sleep 0.2; done
@@ -117,12 +122,20 @@ func TestServer_PlanAdoption(t *testing.T) {
 		t.Skip("fake docker script requires POSIX sh")
 	}
 	dir := t.TempDir()
-	running := `[{"Id":"abc","Name":"/good","Config":{"Image":"img:latest","Env":[],"Entrypoint":null,"Cmd":[]},"State":{"Status":"running","Pid":1},"HostConfig":{"PortBindings":{"8080/tcp":[{"HostIp":"","HostPort":"5800"}]},"Binds":[]}}]`
-	exitd := `[{"Id":"def","Name":"/exitd","Config":{"Image":"img:latest","Env":[],"Entrypoint":null,"Cmd":[]},"State":{"Status":"exited","Pid":0},"HostConfig":{"PortBindings":{},"Binds":[]}}]`
+	specJSON := `"Config":{"Image":"img:latest","Env":[],"Entrypoint":null,"Cmd":[]}`
+	running := `[{"Id":"abc","Name":"/good",` + specJSON + `,"State":{"Status":"running","Pid":1},"HostConfig":{"PortBindings":{"8080/tcp":[{"HostIp":"","HostPort":"5800"}]},"Binds":[]}}]`
+	// Same spec as the running container but not running: after a host
+	// reboot a previously-running container is "exited" (the daemon sets
+	// exit code 255), and a never-started one is "created".
+	exited := `[{"Id":"def","Name":"/exitd",` + specJSON + `,"State":{"Status":"exited","Pid":0},"HostConfig":{"PortBindings":{"8080/tcp":[{"HostIp":"","HostPort":"5800"}]},"Binds":[]}}]`
+	created := `[{"Id":"cde","Name":"/createdc",` + specJSON + `,"State":{"Status":"created","Pid":0},"HostConfig":{"PortBindings":{"8080/tcp":[{"HostIp":"","HostPort":"5800"}]},"Binds":[]}}]`
+	paused := `[{"Id":"pau","Name":"/pausedc",` + specJSON + `,"State":{"Status":"paused","Pid":1},"HostConfig":{"PortBindings":{"8080/tcp":[{"HostIp":"","HostPort":"5800"}]},"Binds":[]}}]`
 	fakeDockerScript(t, dir, map[string]string{
-		"good":    running,
-		"exitd":   exitd,
-		"changed": running, // running, but the spec will not match it
+		"good":     running,
+		"exitd":    exited,
+		"createdc": created,
+		"pausedc":  paused,
+		"changed":  running, // running, but the spec will not match it
 	})
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
@@ -136,6 +149,14 @@ func TestServer_PlanAdoption(t *testing.T) {
 		},
 		"exitd": {
 			Cmd:   fmt.Sprintf("docker run --name exitd -p %s:8080 img:latest", port),
+			Adopt: true,
+		},
+		"createdc": {
+			Cmd:   fmt.Sprintf("docker run --name createdc -p %s:8080 img:latest", port),
+			Adopt: true,
+		},
+		"pausedc": {
+			Cmd:   fmt.Sprintf("docker run --name pausedc -p %s:8080 img:latest", port),
 			Adopt: true,
 		},
 		"changed": {
@@ -152,11 +173,23 @@ func TestServer_PlanAdoption(t *testing.T) {
 
 	plan := planAdoption(context.Background(), cfg, logmon.NewWriter(io.Discard))
 
-	if _, ok := plan.Adopted["good"]; !ok {
+	if m, ok := plan.Adopted["good"]; !ok {
 		t.Errorf("good not adopted; declined = %v", plan.Declined)
+	} else if m.NeedsStart {
+		t.Errorf("good NeedsStart = true, want false (container is running)")
 	}
-	if reason, ok := plan.Declined["exitd"]; !ok || !strings.Contains(reason, "exited") {
-		t.Errorf("exitd declined with %q, want mention of 'exited'", reason)
+	if m, ok := plan.Adopted["exitd"]; !ok {
+		t.Errorf("exitd not adopted (an exited container with a matching spec must be adopted so the attach can start it); declined = %v", plan.Declined)
+	} else if !m.NeedsStart {
+		t.Errorf("exitd NeedsStart = false, want true (container is not running)")
+	}
+	if m, ok := plan.Adopted["createdc"]; !ok {
+		t.Errorf("createdc not adopted (a created container with a matching spec must be adopted so the attach can start it); declined = %v", plan.Declined)
+	} else if !m.NeedsStart {
+		t.Errorf("createdc NeedsStart = false, want true (container is not running)")
+	}
+	if reason, ok := plan.Declined["pausedc"]; !ok || !strings.Contains(reason, "not running") {
+		t.Errorf("pausedc declined with %q, want mention of 'not running' (docker cannot start a paused container)", reason)
 	}
 	if reason, ok := plan.Declined["changed"]; !ok || !strings.Contains(reason, "env") {
 		t.Errorf("changed declined with %q, want mention of 'env'", reason)
@@ -263,6 +296,92 @@ func TestServer_NewAppliesAdoption(t *testing.T) {
 	}
 	if !strings.Contains(string(got), "wait abc123") {
 		t.Errorf("docker wait on the container ID never ran: %q", string(got))
+	}
+}
+
+// TestServer_NewAppliesAdoptionStartsExitedContainer verifies the
+// restart-after-host-reboot flow: the container exists with the right spec
+// but is "exited", so the plan adopts it with NeedsStart and the attach
+// runs `docker start <id>` before `docker wait <id>`.
+func TestServer_NewAppliesAdoptionStartsExitedContainer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker script requires POSIX sh")
+	}
+	dir := t.TempDir()
+	exited := `[{"Id":"abc123","Name":"/m1","Config":{"Image":"img:latest","Env":[],"Entrypoint":null,"Cmd":[]},"State":{"Status":"exited","Pid":0},"HostConfig":{"PortBindings":{"8080/tcp":[{"HostIp":"","HostPort":"5800"}]},"Binds":[]}}]`
+	fakeDockerScript(t, dir, map[string]string{"m1": exited})
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfg := config.Config{HealthCheckTimeout: 15}
+	cfg.Routing.Router.Use = "group"
+	cfg.Routing.Router.Settings.Groups = map[string]config.GroupConfig{
+		"g1": {Members: []string{"m1"}},
+	}
+	cfg.Models = map[string]config.ModelConfig{
+		"m1": {
+			Cmd:           "docker run --name m1 -p 5800:8080 img:latest",
+			Adopt:         true,
+			Proxy:         "http://127.0.0.1:5800",
+			CheckEndpoint: "none",
+		},
+	}
+
+	discard := logmon.NewGroup(io.Discard, true, true, true)
+	st, err := sqlite.New("", "")
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	defer st.Close()
+
+	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Shutdown(time.Second) })
+
+	plan := s.adoption
+	m, ok := plan.Adopted["m1"]
+	if !ok {
+		t.Fatalf("m1 not in the adoption plan: declined = %v", plan.Declined)
+	}
+	if !m.NeedsStart {
+		t.Fatalf("m1 NeedsStart = false, want true (container is exited)")
+	}
+
+	// The eager attach (start + wait) must bring the model to StateReady.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if s.local.GetProcess("m1").State() == process.StateReady {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("model never became ready: %s", s.local.GetProcess("m1").State())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Poll for the LAST invocation (wait): by the time it is in the log,
+	// the earlier start invocation is guaranteed to be there too.
+	got := waitForDockerLog(t, filepath.Join(dir, "docker.argv"), "wait abc123", 5*time.Second)
+	if got == nil {
+		t.Fatalf("fake docker never ran")
+	}
+	log := string(got)
+	startIdx := strings.Index(log, "start abc123")
+	waitIdx := strings.Index(log, "wait abc123")
+	if startIdx < 0 {
+		t.Errorf("docker start on the container ID never ran: %q", log)
+	}
+	if waitIdx < 0 {
+		t.Errorf("docker wait on the container ID never ran: %q", log)
+	}
+	if startIdx > waitIdx {
+		t.Errorf("docker start ran after docker wait: %q", log)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(log), "\n") {
+		if strings.Contains(line, "run") {
+			t.Errorf("model cmd ran during adoption: %q", line)
+		}
 	}
 }
 
