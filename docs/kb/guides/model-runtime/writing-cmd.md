@@ -163,9 +163,14 @@ loading into VRAM, and `docker stop` throws that away.
 `adopt: true` changes the reload behavior. When llama-swap starts up — on a
 fresh start or a reload — it inspects the container the model's `cmd` would
 create (by `--name`, or by the ID written to `--cidfile`). If that container
-is **running** and its spec matches the config (image, `-e` env vars, `-p`
-port bindings, `-v` volumes, and the entrypoint/command args when present in
-`cmd`), llama-swap attaches to it instead of running `cmd`. The attach is a
+exists and its spec matches the config (image, `-e` env vars, `-p` port
+bindings, `-v` volumes, and the entrypoint/command args when present in
+`cmd`), llama-swap attaches to it instead of running `cmd`. A **running**
+container is attached directly; a container in **exited** or **created** state
+(e.g. after a host reboot, which leaves previously-running containers
+"exited") is started first and then attached — the same fresh model load a
+cold start would do, without the "container name already in use" collision a
+new `docker run` would hit. The attach is a
 `docker wait` on the container: the container's lifetime, not the client's,
 becomes the model's lifetime. On a reload the old server's docker client is
 killed *without* running `cmdStop`, so the container keeps serving. The same
@@ -210,6 +215,13 @@ What goes wrong:
   via `cmdStop`; the model cold-starts in the container the new config
   describes. This is deliberate: llama-swap never patches a running
   container to fit a new config.
+- **The host rebooted (or the docker daemon restarted) while the container
+  was running?** The daemon leaves previously-running containers "exited"
+  (exit code 255). llama-swap adopts them and starts them when the model's
+  attach runs, so the model comes up as if it had cold-started — without
+  the "container name already in use" failure a fresh `docker run` would
+  hit against the old container. `--rm` containers never reach this state:
+  the daemon removes them at its startup, so the model cold-starts instead.
 - **`--rm` works fine** for the reload case: a reload never runs
   `cmdStop`, so the container is not stopped or removed. It does mean an
   unload (TTL or manual) removes the container, so the next request

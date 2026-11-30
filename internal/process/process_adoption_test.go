@@ -34,10 +34,11 @@ while :; do sleep 0.2; done
 }
 
 // writeFakeDockerBehavior writes a `docker` script that appends one argv
-// line per invocation to argsFile. The `wait` subcommand either exits with
-// waitExitCode after waitExitAfter (emulating the container dying) or
-// stays alive until SIGTERM (emulating a running container). The `run`
-// subcommand stays alive until SIGTERM.
+// line per invocation to argsFile. The `start` subcommand exits 0
+// immediately (emulating `docker start` succeeding). The `wait` subcommand
+// either exits with waitExitCode after waitExitAfter (emulating the
+// container dying) or stays alive until SIGTERM (emulating a running
+// container). The `run` subcommand stays alive until SIGTERM.
 func writeFakeDockerBehavior(t *testing.T, argsFile string, waitExitAfter time.Duration, waitExitCode int) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -55,6 +56,9 @@ func writeFakeDockerBehavior(t *testing.T, argsFile string, waitExitAfter time.D
 	script := fmt.Sprintf(`#!/bin/sh
 # echo joins argv with single spaces, one line per invocation.
 echo "$@" >> %q
+if [ "$1" = "start" ]; then
+    exit 0
+fi
 if [ "$1" = "wait" ]; then
 %s
 fi
@@ -458,5 +462,106 @@ func TestProcessCommand_AdoptContainer_BindsToContainerID(t *testing.T) {
 	// $@ excludes the script's own path, so this is exactly argv[1:].
 	if strings.TrimSpace(string(got)) != "wait abc123" {
 		t.Errorf("tracked command args = %q, want %q (attach must bind to the ID, not the name)", strings.TrimSpace(string(got)), "wait abc123")
+	}
+}
+
+// TestProcessCommand_AdoptNeedsStart verifies that when the plan reports
+// the container was not running (e.g. "exited" after a host reboot), the
+// attach runs `<binary> start <target>` before `<binary> wait <target>`,
+// in that order, binding both to the container ID.
+func TestProcessCommand_AdoptNeedsStart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker script requires POSIX sh")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "docker.args")
+	fakeDocker := writeFakeDockerBehavior(t, argsFile, 0, 0) // wait stays alive
+
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:           "docker run --name m1 -p 5800:8080 image",
+		Proxy:         "http://127.0.0.1:1",
+		CheckEndpoint: "none",
+	})
+
+	p.AdoptContainer(Adoption{Binary: fakeDocker, Ref: "m1", ContainerID: "abc123", NeedsStart: true})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.EnsureReady(ctx, testStartTimeout); err != nil {
+		t.Fatalf("EnsureReady: %v", err)
+	}
+	t.Cleanup(func() { p.Stop(testStopTimeout) }) //nolint: errcheck
+
+	deadline := time.Now().Add(5 * time.Second)
+	var lines []string
+	for {
+		got, err := os.ReadFile(argsFile)
+		if err == nil {
+			lines = strings.Split(strings.TrimSpace(string(got)), "\n")
+			if len(lines) >= 2 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected start+wait invocations, got %v", lines)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if lines[0] != "start abc123" {
+		t.Errorf("first invocation = %q, want \"start abc123\" (must start before attaching)", lines[0])
+	}
+	if lines[1] != "wait abc123" {
+		t.Errorf("second invocation = %q, want \"wait abc123\"", lines[1])
+	}
+}
+
+// TestProcessCommand_AdoptNeedsStartFailureFailsStart verifies that a failed
+// `docker start` (e.g. the container was removed between plan and attach)
+// fails the model start with a clear error and never runs the wait attach.
+func TestProcessCommand_AdoptNeedsStartFailureFailsStart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker script requires POSIX sh")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "docker.args")
+	fake := filepath.Join(t.TempDir(), "docker")
+	script := fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %q
+if [ "$1" = "start" ]; then
+    echo "Error: No such object: abc123" >&2
+    exit 1
+fi
+trap 'exit 0' TERM
+while :; do sleep 0.2; done
+`, argsFile)
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake docker: %v", err)
+	}
+
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:           "docker run --name m1 -p 5800:8080 image",
+		Proxy:         "http://127.0.0.1:1",
+		CheckEndpoint: "none",
+	})
+
+	p.AdoptContainer(Adoption{Binary: fake, Ref: "m1", ContainerID: "abc123", NeedsStart: true})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := p.EnsureReady(ctx, testStartTimeout)
+	if err == nil {
+		t.Fatalf("EnsureReady succeeded; want a failure from the failed docker start")
+	}
+	if !strings.Contains(err.Error(), "failed to start container") {
+		t.Fatalf("EnsureReady error = %v, want \"failed to start container\"", err)
+	}
+	waitForState(t, p, StateStopped)
+
+	got, readErr := os.ReadFile(argsFile)
+	if readErr != nil {
+		t.Fatalf("read argv log: %v", readErr)
+	}
+	if strings.TrimSpace(string(got)) != "start abc123" {
+		t.Errorf("argv log = %q, want only \"start abc123\" (wait must not run after a failed start)", strings.TrimSpace(string(got)))
 	}
 }

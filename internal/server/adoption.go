@@ -23,6 +23,10 @@ type adoptedModel struct {
 	// reference, so it cannot drift onto a different container that later
 	// reuses the name (container IDs are never reused).
 	ContainerID string
+	// NeedsStart is true when the container was not running at plan time
+	// (state "exited" or "created" — e.g. after a host reboot). The attach
+	// starts the container before waiting on it.
+	NeedsStart bool
 }
 
 // adoptionPlan is the result of comparing the adopt-enabled models against
@@ -64,6 +68,7 @@ func planAdoption(ctx context.Context, cfg config.Config, proxyLog *logmon.Monit
 	type result struct {
 		spec        *dockerutil.RunSpec
 		containerID string
+		needsStart  bool
 		declined    string
 	}
 	results := make([]result, len(adoptIDs))
@@ -72,8 +77,8 @@ func planAdoption(ctx context.Context, cfg config.Config, proxyLog *logmon.Monit
 		wg.Add(1)
 		go func(i int, id string) {
 			defer wg.Done()
-			spec, containerID, declined := evaluateAdoption(ctx, cfg.Models[id])
-			results[i] = result{spec: spec, containerID: containerID, declined: declined}
+			spec, containerID, needsStart, declined := evaluateAdoption(ctx, cfg.Models[id])
+			results[i] = result{spec: spec, containerID: containerID, needsStart: needsStart, declined: declined}
 		}(i, id)
 	}
 	wg.Wait()
@@ -85,9 +90,13 @@ func planAdoption(ctx context.Context, cfg config.Config, proxyLog *logmon.Monit
 	for i, id := range adoptIDs {
 		r := results[i]
 		if r.spec != nil {
-			plan.Adopted[id] = &adoptedModel{Spec: r.spec, ContainerID: r.containerID}
+			plan.Adopted[id] = &adoptedModel{Spec: r.spec, ContainerID: r.containerID, NeedsStart: r.needsStart}
 			if ref, err := r.spec.ContainerRef(); err == nil {
-				proxyLog.Infof("model %s: adopting existing container %q", id, ref)
+				if r.needsStart {
+					proxyLog.Infof("model %s: adopting existing container %q (not running; it will be started on attach)", id, ref)
+				} else {
+					proxyLog.Infof("model %s: adopting existing container %q", id, ref)
+				}
 			}
 			continue
 		}
@@ -101,31 +110,45 @@ func planAdoption(ctx context.Context, cfg config.Config, proxyLog *logmon.Monit
 
 // evaluateAdoption checks one adopt-enabled model against the container its
 // cmd would create and reports either the spec and container ID to attach
-// to or a decline reason. It never returns a spec with a decline reason
-// set.
-func evaluateAdoption(ctx context.Context, mc config.ModelConfig) (spec *dockerutil.RunSpec, containerID, declined string) {
+// to or a decline reason. A container that exists and matches the spec but
+// is not running (state "exited" or "created") is adopted too, with
+// needsStart set so the attach starts it first. It never returns a spec
+// with a decline reason set.
+func evaluateAdoption(ctx context.Context, mc config.ModelConfig) (spec *dockerutil.RunSpec, containerID string, needsStart bool, declined string) {
 	specParsed, err := dockerutil.ParseRun(mc.Cmd)
 	if err != nil {
 		// Unreachable in practice: config loading rejects adopt: true
 		// with a non-docker cmd. Kept so a future loader change cannot
 		// silently adopt against a garbage spec.
-		return nil, "", fmt.Sprintf("cmd is not a docker or podman run command: %v", err)
+		return nil, "", false, fmt.Sprintf("cmd is not a docker or podman run command: %v", err)
 	}
 	ref, err := specParsed.ContainerRef()
 	if err != nil {
-		return nil, "", fmt.Sprintf("container cannot be identified: %v", err)
+		return nil, "", false, fmt.Sprintf("container cannot be identified: %v", err)
 	}
 	container, err := dockerutil.Inspect(ctx, specParsed.Binary, ref)
 	if err != nil {
-		return nil, "", fmt.Sprintf("container %q could not be inspected: %v", ref, err)
+		return nil, "", false, fmt.Sprintf("container %q could not be inspected: %v", ref, err)
 	}
-	if container.State.Status != "running" {
-		return nil, "", fmt.Sprintf("container %q is %s, not running", ref, container.State.Status)
+	switch container.State.Status {
+	case "running":
+		// Attach directly; the container is already serving.
+	case "exited", "created":
+		// The container exists with the right spec but is not running —
+		// e.g. a host reboot or daemon restart leaves a previously-running
+		// container "exited" (exit code 255). Starting it re-runs the
+		// entrypoint (the same fresh model load a cold start would do)
+		// without the "container name already in use" collision a new
+		// `docker run` would hit. (--rm containers do not reach this branch:
+		// the daemon removes them at startup, so there is nothing to adopt.)
+		needsStart = true
+	default:
+		return nil, "", false, fmt.Sprintf("container %q is %s, not running", ref, container.State.Status)
 	}
 	if ok, reason := specParsed.Matches(container); !ok {
-		return nil, "", reason
+		return nil, "", false, reason
 	}
-	return specParsed, container.ID, ""
+	return specParsed, container.ID, needsStart, ""
 }
 
 // applyAdoption marks the adopted models' processes for a one-shot attach
@@ -150,7 +173,7 @@ func (s *Server) applyAdoption(plan *adoptionPlan) {
 			s.logs.ProxyLogs.Warnf("model %s: adoption skipped, container reference unavailable: %v", id, err)
 			continue
 		}
-		a.AdoptContainer(process.Adoption{Binary: model.Spec.Binary, Ref: ref, ContainerID: model.ContainerID})
+		a.AdoptContainer(process.Adoption{Binary: model.Spec.Binary, Ref: ref, ContainerID: model.ContainerID, NeedsStart: model.NeedsStart})
 	}
 
 	if s.pause.Paused() {
