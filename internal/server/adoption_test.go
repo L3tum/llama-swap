@@ -258,7 +258,7 @@ func TestServer_NewAppliesAdoption(t *testing.T) {
 	}
 	defer st.Close()
 
-	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil, nil)
+	s, err := New(cfg, discard, nil, nil, st, BuildInfo{}, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -333,7 +333,7 @@ func TestServer_NewAppliesAdoptionStartsExitedContainer(t *testing.T) {
 	}
 	defer st.Close()
 
-	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil, nil)
+	s, err := New(cfg, discard, nil, nil, st, BuildInfo{}, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -437,7 +437,7 @@ func TestServer_ShutdownDetachesAdoptModels(t *testing.T) {
 	}
 	defer st.Close()
 
-	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil, nil)
+	s, err := New(cfg, discard, nil, nil, st, BuildInfo{}, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -520,7 +520,7 @@ func TestServer_NewAppliesAdoptionSkipsEagerAttachWhenPaused(t *testing.T) {
 	// Start up while inference is paused.
 	ps := NewPauseState()
 	ps.set(true)
-	s, err := New(cfg, discard, nil, st, BuildInfo{}, nil, nil, nil, ps)
+	s, err := New(cfg, discard, nil, nil, st, BuildInfo{}, nil, nil, nil, ps)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
