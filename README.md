@@ -73,7 +73,7 @@ Built in Go for performance and simplicity, llama-swap has zero dependencies and
   - Switch model ID routing at runtime with profiles
   - Run concurrent models with a custom DSL swap matrix ([#643](https://github.com/mostlygeek/llama-swap/issues/643))
   - Automatic unloading of models after timeout by setting a `ttl`
-  - Docker and Podman support using `cmd` and `cmdStop` together, and `adopt` to keep containers alive across config reloads
+  - Docker and Podman support using `cmd` and `cmdStop` together, and `adopt` to keep containers alive across config reloads and llama-swap restarts
   - Preload models on startup with `hooks` ([#235](https://github.com/mostlygeek/llama-swap/pull/235))
   - Apply filters to requests to control inference with `stripParams`, `setParams` and `setParamsByID`
 

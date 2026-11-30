@@ -2,6 +2,16 @@
 
 Status: FINAL (all user decisions incorporated)
 
+> **Superseded (2026-11-30): shutdown semantics.** This plan decided that a
+> full llama-swap shutdown stops models the usual way (running `CmdStop`),
+> so with the recommended `cmdStop: docker stop ${MODEL_ID}` + `--rm`
+> setup nothing was left to adopt after a restart. llama-swap's shutdown
+> path now passes `Server.AdoptModelIDs()` to `ShutdownWithDetach`: on a
+> full shutdown, adopt-enabled models are **detached** (client killed
+> without `cmdStop`) so the container keeps running for the next startup to
+> adopt. Unloads (TTL/manual) and reloads are unchanged. See
+> `docs/kb/guides/model-runtime/writing-cmd.md`.
+
 ## Implementation notes (post-review fixes)
 
 The themed code review of this implementation found issues; the following
