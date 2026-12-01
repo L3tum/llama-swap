@@ -72,6 +72,53 @@ func TestDockerUtil_ParseRun_EqualsForm(t *testing.T) {
 	}
 }
 
+func TestDockerUtil_ParseRun_ConcatenatedShortFlags(t *testing.T) {
+	// Docker also accepts value-taking short flags glued to their value
+	// (-eFOO=bar, -p8080:80, -v/src:/dst); the spec must record them, or
+	// Matches would be looser than the command actually specifies.
+	spec, err := ParseRun(`docker run --name m1 -eCUDA_VISIBLE_DEVICES=0 -eHOST -p5800:8080 -v/models:/models img`)
+	if err != nil {
+		t.Fatalf("ParseRun: %v", err)
+	}
+	if spec.Name != "m1" || spec.Image != "img" {
+		t.Errorf("got name=%q image=%q", spec.Name, spec.Image)
+	}
+	if len(spec.Env) != 2 || spec.Env[0] != "CUDA_VISIBLE_DEVICES=0" || spec.Env[1] != "HOST" {
+		t.Errorf("Env = %v, want [CUDA_VISIBLE_DEVICES=0 HOST]", spec.Env)
+	}
+	if len(spec.Ports) != 1 || spec.Ports[0] != "5800:8080" {
+		t.Errorf("Ports = %v, want [5800:8080]", spec.Ports)
+	}
+	if len(spec.Volumes) != 1 || spec.Volumes[0] != "/models:/models" {
+		t.Errorf("Volumes = %v, want [/models:/models]", spec.Volumes)
+	}
+}
+
+func TestDockerUtil_ParseRun_ConcatenatedPortConstrainsMatches(t *testing.T) {
+	// Regression: before concatenated short flags were parsed, a cmd
+	// written as -p5800:8080 produced a spec with no Ports at all, so a
+	// container without the binding still "matched".
+	spec, err := ParseRun(`docker run --name m1 -p5800:8080 img:latest`)
+	if err != nil {
+		t.Fatalf("ParseRun: %v", err)
+	}
+
+	withoutBinding := &Container{}
+	withoutBinding.Config.Image = "img:latest"
+	if ok, _ := spec.Matches(withoutBinding); ok {
+		t.Errorf("Matches = true for container without the spec's port binding, want false")
+	}
+
+	withBinding := &Container{}
+	withBinding.Config.Image = "img:latest"
+	withBinding.HostConfig.PortBindings = map[string][]PortBinding{
+		"8080/tcp": {{HostPort: "5800"}},
+	}
+	if ok, reason := spec.Matches(withBinding); !ok {
+		t.Errorf("Matches = false: %s", reason)
+	}
+}
+
 func TestDockerUtil_ParseRun_EntrypointAndCommand(t *testing.T) {
 	spec, err := ParseRun(`docker run --entrypoint /bin/sh img -c echo`)
 	if err != nil {
