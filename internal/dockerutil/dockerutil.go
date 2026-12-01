@@ -110,6 +110,33 @@ func ParseRun(cmd string) (*RunSpec, error) {
 		}
 
 		opt, value, hasValue := strings.Cut(arg, "=")
+
+		// Docker also accepts value-taking short flags in concatenated
+		// form (-eFOO=bar, -p8080:80, -v/src:/dst) in addition to the
+		// spaced and --opt=value forms. Map the flags that feed the spec
+		// onto the two-character form the switch below handles; the
+		// value stays inline, so no following argument is consumed.
+		if len(opt) > 2 && opt[0] == '-' && opt[1] != '-' {
+			var short string
+			switch opt[1] {
+			case 'e':
+				short = "-e"
+			case 'p':
+				short = "-p"
+			case 'v':
+				short = "-v"
+			}
+			if short != "" {
+				if hasValue {
+					value = opt[2:] + "=" + value
+				} else {
+					value = opt[2:]
+				}
+				hasValue = true
+				opt = short
+			}
+		}
+
 		next := func(option string) (string, error) {
 			if i+1 >= len(args) {
 				return "", fmt.Errorf("option %s requires a value", option)
