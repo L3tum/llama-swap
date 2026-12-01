@@ -163,7 +163,8 @@ loading into VRAM, and `docker stop` throws that away.
 `adopt: true` changes the reload behavior. When llama-swap starts up — on a
 fresh start or a reload — it inspects the container the model's `cmd` would
 create (by `--name`, or by the ID written to `--cidfile`). If that container
-exists and its spec matches the config (image, `-e` env vars, `-p` port
+exists and its spec matches the config (image, `-e` env var names — the
+values are never compared, because they may be secrets —, `-p` port
 bindings, `-v` volumes, and the entrypoint/command args when present in
 `cmd`), llama-swap attaches to it instead of running `cmd`. A **running**
 container is attached directly; a container in **exited** or **created** state
@@ -210,11 +211,14 @@ What goes wrong:
   the container keeps holding its VRAM until the next startup adopts it or
   you stop it yourself (`docker stop ${MODEL_ID}`). If you want llama-swap
   exiting to unload the model, drop `adopt: true`.
-- **The config changed something the match checks** (image, port, env,
-  volume, args)? Adoption declines and the old server stops the container
-  via `cmdStop`; the model cold-starts in the container the new config
-  describes. This is deliberate: llama-swap never patches a running
-  container to fit a new config.
+- **The config changed something the match checks** (image, port,
+  volume, args, or an env var's *name*)? Adoption declines and the old
+  server stops the container via `cmdStop`; the model cold-starts in the
+  container the new config describes. This is deliberate: llama-swap
+  never patches a running container to fit a new config. Changing only
+  an env var's *value* does not decline — matching is by name, because
+  values may be secrets — so the adopted container keeps serving with
+  its old value until the next cold start.
 - **The host rebooted (or the docker daemon restarted) while the container
   was running?** The daemon leaves previously-running containers "exited"
   (exit code 255). llama-swap adopts them and starts them when the model's
