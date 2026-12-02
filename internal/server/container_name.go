@@ -27,29 +27,51 @@ var dockerContainerRoots = defaultDockerContainerRoots
 // container process on the host is a descendant of the container's root PID
 // (the host PID docker reports for its init process), so a PID is matched by
 // walking the host parent chain up to a container root PID. The root list is
-// re-resolved from docker on a TTL.
+// re-resolved from docker on a TTL. The resolution itself runs outside the
+// lock because dockerContainerRoots makes up to two docker CLI calls, ~10s
+// each when the daemon is wedged; lookups that arrive while a refresh is in
+// flight serve the current, possibly stale, roots instead of waiting.
 type containerNameResolver struct {
-	mu      sync.Mutex
-	roots   map[int]string
-	fetched time.Time
+	mu         sync.Mutex
+	roots      map[int]string
+	fetched    time.Time
+	refreshing bool
 }
 
 // nameFor returns the container name for a host PID, or "" when the PID does
 // not belong to a running container (or docker is unavailable). parentCache
 // is a per-request cache of host parent PIDs, shared between lookups.
+//
+// A refresh runs outside the lock so a wedged docker daemon cannot hold it
+// for ~10s; a lookup that arrives while one is in flight serves the current
+// roots instead of waiting. The TTL is 30s, so the staleness is bounded.
 func (r *containerNameResolver) nameFor(pid int, parentCache map[int]int) string {
 	if pid <= 0 {
 		return ""
 	}
 
 	r.mu.Lock()
-	if time.Since(r.fetched) > containerNameTTL {
-		r.roots = dockerContainerRoots()
+	if time.Since(r.fetched) > containerNameTTL && !r.refreshing {
+		// Double-checked lock with an in-flight guard: whoever wins the
+		// refresh releases the lock while the docker calls run; the flag
+		// keeps concurrent lookups from starting a second one.
+		r.refreshing = true
+		r.mu.Unlock()
+		roots := dockerContainerRoots()
+		r.mu.Lock()
+		r.roots = roots
 		r.fetched = time.Now()
+		r.refreshing = false
 	}
 	roots := r.roots
 	r.mu.Unlock()
 
+	return matchRoots(roots, pid, parentCache)
+}
+
+// matchRoots walks the parent chain of pid up to maxContainerNameDepth and
+// returns the name of the first container root it reaches, or "".
+func matchRoots(roots map[int]string, pid int, parentCache map[int]int) string {
 	if len(roots) == 0 {
 		return ""
 	}

@@ -132,3 +132,72 @@ func TestServer_AnnotateContainerNamesDoesNotMutateInput(t *testing.T) {
 		t.Fatalf("annotateContainerNames() = %+v, want container name set on the copy", out)
 	}
 }
+
+// TestServer_ContainerNameServesStaleRootsWhileRefreshInFlight pins the
+// in-flight guard: while a slow refresh is running (the first docker call
+// below blocks on a channel), a concurrent lookup must serve the current
+// roots instead of waiting for docker. Without the guard, the refresh holds
+// the resolver's lock and the concurrent lookup blocks behind it.
+func TestServer_ContainerNameServesStaleRootsWhileRefreshInFlight(t *testing.T) {
+	oldRoots := dockerContainerRoots
+	defer func() { dockerContainerRoots = oldRoots }()
+
+	block := make(chan struct{})
+	entered := make(chan struct{})
+	dockerContainerRoots = func() map[int]string {
+		// The single refresh this test triggers: block until released.
+		close(entered)
+		<-block
+		return map[int]string{100: "updated"}
+	}
+
+	r := &containerNameResolver{}
+	// Seed roots and expire the TTL so the next lookup starts a refresh.
+	r.mu.Lock()
+	r.roots = map[int]string{100: "cached"}
+	r.fetched = time.Now().Add(-time.Hour)
+	r.mu.Unlock()
+
+	// The first lookup starts the refresh and blocks inside it.
+	first := make(chan string, 1)
+	go func() {
+		first <- r.nameFor(100, map[int]int{})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the first lookup to start its refresh")
+	}
+
+	// A concurrent lookup must complete from the cached roots without
+	// waiting for the blocked refresh.
+	second := make(chan string, 1)
+	go func() {
+		second <- r.nameFor(100, map[int]int{})
+	}()
+	select {
+	case got := <-second:
+		if got != "cached" {
+			t.Fatalf("concurrent lookup = %q, want %q (served from the cached roots)", got, "cached")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent lookup waited for the in-flight refresh; it must serve the cached roots")
+	}
+
+	// Release the blocked refresh; the first lookup sees the updated roots.
+	close(block)
+	select {
+	case got := <-first:
+		if got != "updated" {
+			t.Fatalf("first lookup = %q, want %q (the refreshed roots)", got, "updated")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first lookup did not complete after the refresh was released")
+	}
+
+	// The refreshed roots are cached now, so this lookup must not call
+	// docker again (the fake would panic on a second close(entered)).
+	if got := r.nameFor(100, map[int]int{}); got != "updated" {
+		t.Fatalf("lookup after refresh = %q, want %q", got, "updated")
+	}
+}
