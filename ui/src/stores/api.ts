@@ -526,21 +526,21 @@ export async function unloadSingleModel(model: string): Promise<void> {
 }
 
 export async function engageGlobalLock(): Promise<void> {
-  const response = await fetch("/api/lock", { method: "POST" });
+  const response = await fetch(apiUrl("/api/lock"), { method: "POST" });
   if (!response.ok) {
     throw new Error(`Failed to engage global lock: ${response.status}`);
   }
 }
 
 export async function releaseGlobalLock(): Promise<void> {
-  const response = await fetch("/api/lock/unlock", { method: "POST" });
+  const response = await fetch(apiUrl("/api/lock/unlock"), { method: "POST" });
   if (!response.ok) {
     throw new Error(`Failed to release global lock: ${response.status}`);
   }
 }
 
 export async function lockModel(model: string): Promise<void> {
-  const response = await fetch(`/api/models/lock/${encodeURIComponent(model)}`, {
+  const response = await fetch(apiUrl(`/api/models/lock/${encodeURIComponent(model)}`), {
     method: "POST",
   });
   if (!response.ok) {
@@ -549,7 +549,7 @@ export async function lockModel(model: string): Promise<void> {
 }
 
 export async function unlockModel(model: string): Promise<void> {
-  const response = await fetch(`/api/models/unlock/${encodeURIComponent(model)}`, {
+  const response = await fetch(apiUrl(`/api/models/unlock/${encodeURIComponent(model)}`), {
     method: "POST",
   });
   if (!response.ok) {

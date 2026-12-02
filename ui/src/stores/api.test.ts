@@ -4,6 +4,7 @@ import {
   activeProfile,
   activityRevision,
   enableAPIEvents,
+  engageGlobalLock,
   fetchPlaygroundModels,
   fetchProfiles,
   fetchTailcatStatus,
@@ -15,17 +16,20 @@ import {
   inFlightRequests,
   inferencePaused,
   inflightRequestEntries,
+  lockModel,
   models,
   pauseInference,
   playgroundModels,
   profileModels,
   profiles,
+  releaseGlobalLock,
   resumeInference,
   selectorModels,
   setActiveProfile,
   pendingProfileSwitch,
   tailcatStatus,
   uiConfig,
+  unlockModel,
   helpAgentEnabled,
 } from "./api";
 import { inflightHistory } from "./inflightActivity";
@@ -495,5 +499,51 @@ describe("load lock", () => {
     globalLock.set(true);
     enableAPIEvents(false);
     expect(get(globalLock)).toBe(false);
+  });
+});
+
+describe("load lock api", () => {
+  it("engages the global lock through the mount prefix", async () => {
+    vi.stubGlobal("window", { location: { pathname: "/asubpath/llama-swap/ui/" } });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
+    await engageGlobalLock();
+    expect(fetch).toHaveBeenCalledWith("/asubpath/llama-swap/api/lock", { method: "POST" });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 500 }));
+    await expect(engageGlobalLock()).rejects.toThrow("Failed to engage global lock: 500");
+  });
+
+  it("releases the global lock through the mount prefix", async () => {
+    vi.stubGlobal("window", { location: { pathname: "/asubpath/llama-swap/ui/" } });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
+    await releaseGlobalLock();
+    expect(fetch).toHaveBeenCalledWith("/asubpath/llama-swap/api/lock/unlock", { method: "POST" });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 503 }));
+    await expect(releaseGlobalLock()).rejects.toThrow("Failed to release global lock: 503");
+  });
+
+  it("locks a model through the mount prefix", async () => {
+    vi.stubGlobal("window", { location: { pathname: "/asubpath/llama-swap/ui/" } });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
+    await lockModel("m1");
+    expect(fetch).toHaveBeenCalledWith("/asubpath/llama-swap/api/models/lock/m1", { method: "POST" });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 409 }));
+    await expect(lockModel("m1")).rejects.toThrow("Failed to lock model: 409");
+  });
+
+  it("unlocks a model through the mount prefix", async () => {
+    vi.stubGlobal("window", { location: { pathname: "/asubpath/llama-swap/ui/" } });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
+    await unlockModel("m1");
+    expect(fetch).toHaveBeenCalledWith("/asubpath/llama-swap/api/models/unlock/m1", { method: "POST" });
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 409 }));
+    await expect(unlockModel("m1")).rejects.toThrow("Failed to unlock model: 409");
   });
 });
