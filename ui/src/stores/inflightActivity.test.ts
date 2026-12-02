@@ -43,9 +43,20 @@ describe("recordInflightCounts", () => {
     expect(get(inflightHistory).a.map((p) => p.count)).toEqual([2, 0]);
   });
 
+  it("drops a vanished model to zero when it leaves the counts", () => {
+    recordInflightCounts({ a: 1 });
+    recordInflightCounts({ b: 1 });
+    expect(get(inflightHistory).a.map((p) => p.count)).toEqual([1, 0]);
+    expect(get(inflightHistory).b.map((p) => p.count)).toEqual([1]);
+
+    // A model already at zero is not recorded again.
+    recordInflightCounts({ b: 1 });
+    expect(get(inflightHistory).a.map((p) => p.count)).toEqual([1, 0]);
+  });
+
   it("tracks each model independently", () => {
     recordInflightCounts({ a: 1, b: 3 });
-    recordInflightCounts({ a: 0 });
+    recordInflightCounts({ a: 0, b: 3 });
     expect(get(inflightHistory).a.map((p) => p.count)).toEqual([1, 0]);
     expect(get(inflightHistory).b.map((p) => p.count)).toEqual([3]);
   });
