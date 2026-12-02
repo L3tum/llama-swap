@@ -31,7 +31,7 @@ export function inflightCountsByModel(
   return counts;
 }
 
-/** Record the current per-model counts, appending a point only when a model's count changed. */
+/** Record the current per-model counts, appending a point only when a model's count changed; models missing from `counts` drop to zero. */
 export function recordInflightCounts(counts: Record<string, number>): void {
   const now = Date.now();
   inflightHistory.update((history) => {
@@ -47,6 +47,24 @@ export function recordInflightCounts(counts: Record<string, number>): void {
       points.push({ t: now, count });
       if (!next) next = { ...history };
       next[model] = points;
+    }
+    // A tracked model absent from a new counts report is no longer in
+    // flight, so record its drop to zero instead of dangling at the last
+    // counted point.
+    for (const model of Object.keys(history)) {
+      if (model in counts) continue;
+      const series = history[model];
+      const last = series[series.length - 1];
+      if (!last || last.count === 0) continue;
+      if (!next) next = { ...history };
+      next[model] = [
+        ...series.slice(
+          series.length >= INFLIGHT_HISTORY_MAX_POINTS
+            ? series.length - INFLIGHT_HISTORY_MAX_POINTS + 1
+            : 0
+        ),
+        { t: now, count: 0 },
+      ];
     }
     return next ?? history;
   });
