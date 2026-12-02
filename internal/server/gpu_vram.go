@@ -68,19 +68,6 @@ func (s *Server) modelProcessVramMB(modelID string, mc config.ModelConfig, procP
 	return gpuProcessVramMB(roots, procStats)
 }
 
-func modelProcessVramMB(mc config.ModelConfig, procPID int, procStats []perf.GpuProcStat) int {
-	if procPID <= 0 || len(procStats) == 0 {
-		return 0
-	}
-
-	ref, binary := containerRefAndBinary(mc)
-	roots := []int{procPID}
-	if ref != "" {
-		roots = append(roots, inspectDockerRootPIDs(binary, []string{ref})...)
-	}
-	return gpuProcessVramMB(roots, procStats)
-}
-
 func gpuProcessVramMB(rootPIDs []int, procStats []perf.GpuProcStat) int {
 	if len(rootPIDs) == 0 || len(procStats) == 0 {
 		return 0
