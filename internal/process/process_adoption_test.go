@@ -13,9 +13,10 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/config"
 )
 
-// writeFakeDocker writes a shell script that records its arguments and then
-// stays alive (like `docker wait` against a running container), killing
-// itself on SIGTERM.
+// writeFakeDocker writes a shell script that records its arguments and
+// then stays alive (like `docker wait` against a running container),
+// killing itself on SIGTERM. The `start` subcommand exits 0 immediately,
+// like `docker start` on an already-running container.
 func writeFakeDocker(t *testing.T, argsFile string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -24,6 +25,9 @@ func writeFakeDocker(t *testing.T, argsFile string) string {
 	fake := filepath.Join(t.TempDir(), "docker")
 	script := fmt.Sprintf(`#!/bin/sh
 printf "%%s " "$@" > %q
+if [ "$1" = "start" ]; then
+    exit 0
+fi
 trap 'exit 0' TERM
 while :; do sleep 0.2; done
 `, argsFile)
@@ -96,21 +100,25 @@ func TestProcessCommand_AdoptContainer(t *testing.T) {
 	t.Cleanup(func() { p.Stop(testStopTimeout) }) //nolint: errcheck
 
 	// The fake docker is a shell script, so give it a moment to write its
-	// arguments file after cmd.Start() returned.
+	// arguments file after cmd.Start() returned. The attach pre-starts the
+	// container first (`start` overwrites the log with its argv), so poll
+	// until the `wait` invocation is the last one recorded.
 	var got []byte
 	var err error
+	wantArgs := "wait container-1"
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if got, err = os.ReadFile(argsFile); err == nil {
+		if got, err = os.ReadFile(argsFile); err == nil && strings.TrimSpace(string(got)) == wantArgs {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("fake docker never ran: %v", err)
+			if err != nil {
+				t.Fatalf("fake docker never ran: %v", err)
+			}
+			t.Fatalf("fake docker argv log never reached %q: %q", wantArgs, strings.TrimSpace(string(got)))
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	// $@ excludes the script's own path, so this is exactly argv[1:].
-	wantArgs := "wait container-1"
 	if strings.TrimSpace(string(got)) != wantArgs {
 		t.Errorf("tracked command args = %q, want %q", strings.TrimSpace(string(got)), wantArgs)
 	}
@@ -368,20 +376,23 @@ func TestProcessCommand_AdoptFallbackAfterWaitExit(t *testing.T) {
 		got, err := os.ReadFile(argsFile)
 		if err == nil {
 			lines = strings.Split(strings.TrimSpace(string(got)), "\n")
-			if len(lines) >= 2 {
+			if len(lines) >= 3 {
 				break
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("expected two fake docker invocations, got %q", lines)
+			t.Fatalf("expected three fake docker invocations, got %q", lines)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if lines[0] != "wait m1" {
-		t.Errorf("first invocation = %q, want \"wait m1\"", lines[0])
+	if lines[0] != "start m1" {
+		t.Errorf("first invocation = %q, want \"start m1\" (the attach pre-starts the container)", lines[0])
 	}
-	if lines[1] != "run --name m1 -p 5800:8080 image" {
-		t.Errorf("second invocation = %q, want the real docker run cmd", lines[1])
+	if lines[1] != "wait m1" {
+		t.Errorf("second invocation = %q, want \"wait m1\"", lines[1])
+	}
+	if lines[2] != "run --name m1 -p 5800:8080 image" {
+		t.Errorf("third invocation = %q, want the real docker run cmd", lines[2])
 	}
 }
 
@@ -446,22 +457,28 @@ func TestProcessCommand_AdoptContainer_BindsToContainerID(t *testing.T) {
 	t.Cleanup(func() { p.Stop(testStopTimeout) }) //nolint: errcheck
 
 	// The fake docker is a shell script, so give it a moment to write its
-	// arguments file after cmd.Start() returned.
+	// arguments file after cmd.Start() returned. The attach pre-starts the
+	// container first (`start` overwrites the log with its argv), so poll
+	// until the `wait` invocation is the last one recorded.
 	var got []byte
 	var err error
+	wantArgs := "wait abc123"
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if got, err = os.ReadFile(argsFile); err == nil {
+		if got, err = os.ReadFile(argsFile); err == nil && strings.TrimSpace(string(got)) == wantArgs {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("fake docker never ran: %v", err)
+			if err != nil {
+				t.Fatalf("fake docker never ran: %v", err)
+			}
+			t.Fatalf("fake docker argv log never reached %q: %q", wantArgs, strings.TrimSpace(string(got)))
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	// $@ excludes the script's own path, so this is exactly argv[1:].
-	if strings.TrimSpace(string(got)) != "wait abc123" {
-		t.Errorf("tracked command args = %q, want %q (attach must bind to the ID, not the name)", strings.TrimSpace(string(got)), "wait abc123")
+	if strings.TrimSpace(string(got)) != wantArgs {
+		t.Errorf("tracked command args = %q, want %q (attach must bind to the ID, not the name)", strings.TrimSpace(string(got)), wantArgs)
 	}
 }
 
@@ -563,5 +580,144 @@ while :; do sleep 0.2; done
 	}
 	if strings.TrimSpace(string(got)) != "start abc123" {
 		t.Errorf("argv log = %q, want only \"start abc123\" (wait must not run after a failed start)", strings.TrimSpace(string(got)))
+	}
+}
+
+// TestProcessCommand_AdoptContainerDiedBeforeAttach covers the
+// plan→attach window: the container was running at plan time
+// (NeedsStart=false) but exited before the attach and still exists. The
+// attach pre-starts the container (re-running its entrypoint — the same
+// fresh model load a cold start would do) and then waits on it, so the
+// model loads instead of getting stuck behind the dead container's name
+// until someone manually runs `docker start`.
+func TestProcessCommand_AdoptContainerDiedBeforeAttach(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker script requires POSIX sh")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "docker.args")
+	// `start` succeeds (emulates `docker start` restarting an exited
+	// container); `wait` stays alive (the container is serving again).
+	fakeDocker := writeFakeDockerBehavior(t, argsFile, 0, 0)
+
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:           "docker run --name m1 -p 5800:8080 image",
+		Proxy:         "http://127.0.0.1:1",
+		CheckEndpoint: "none",
+	})
+
+	// NeedsStart is false: the container was running at plan time.
+	p.AdoptContainer(Adoption{Binary: fakeDocker, Ref: "m1", ContainerID: "abc123"})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.EnsureReady(ctx, testStartTimeout); err != nil {
+		t.Fatalf("EnsureReady: %v", err)
+	}
+	t.Cleanup(func() { p.Stop(testStopTimeout) }) //nolint: errcheck
+
+	deadline := time.Now().Add(5 * time.Second)
+	var lines []string
+	for {
+		got, err := os.ReadFile(argsFile)
+		if err == nil {
+			lines = strings.Split(strings.TrimSpace(string(got)), "\n")
+			if len(lines) >= 2 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected start+wait invocations, got %v", lines)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if lines[0] != "start abc123" {
+		t.Errorf("first invocation = %q, want \"start abc123\" (the attach pre-starts the container even when it was running at plan time)", lines[0])
+	}
+	if lines[1] != "wait abc123" {
+		t.Errorf("second invocation = %q, want \"wait abc123\"", lines[1])
+	}
+}
+
+// TestProcessCommand_AdoptContainerGoneBeforeAttach covers the other side
+// of the plan→attach window: the container was running at plan time but
+// was removed before the attach. The pre-start fails and the adoption
+// start fails with a clear error; the one-shot is consumed, so the next
+// start runs the model's normal cmd and the model loads instead of
+// staying stuck behind the dead container's name.
+func TestProcessCommand_AdoptContainerGoneBeforeAttach(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker script requires POSIX sh")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "docker.args")
+	fake := filepath.Join(t.TempDir(), "docker")
+	script := fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %q
+if [ "$1" = "start" ]; then
+    echo "Error: No such container: abc123" >&2
+    exit 1
+fi
+trap 'exit 0' TERM
+while :; do sleep 0.2; done
+`, argsFile)
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake docker: %v", err)
+	}
+	// The second start runs the model cmd verbatim (`docker run ...`), so
+	// the fake docker must resolve from PATH. A `run` invocation stays
+	// alive until SIGTERM, like a serving model container.
+	t.Setenv("PATH", filepath.Dir(fake)+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:           "docker run --name m1 -p 5800:8080 image",
+		Proxy:         "http://127.0.0.1:1",
+		CheckEndpoint: "none",
+	})
+
+	// NeedsStart is false: the container was running at plan time.
+	p.AdoptContainer(Adoption{Binary: fake, Ref: "m1", ContainerID: "abc123"})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := p.EnsureReady(ctx, testStartTimeout)
+	if err == nil {
+		t.Fatalf("EnsureReady (adoption start) succeeded; want a failure from the failed pre-start")
+	}
+	if !strings.Contains(err.Error(), "failed to start container") {
+		t.Fatalf("EnsureReady error = %v, want \"failed to start container\"", err)
+	}
+	waitForState(t, p, StateStopped)
+
+	// Recovery: the one-shot attach is spent, so this start must run the
+	// model's normal cmd instead of attaching to the dead container.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel2()
+	if err := p.EnsureReady(ctx2, testStartTimeout); err != nil {
+		t.Fatalf("EnsureReady (normal start): %v", err)
+	}
+	t.Cleanup(func() { p.Stop(testStopTimeout) }) //nolint: errcheck
+	waitForState(t, p, StateReady)
+
+	deadline := time.Now().Add(5 * time.Second)
+	var lines []string
+	for {
+		got, rerr := os.ReadFile(argsFile)
+		if rerr == nil {
+			lines = strings.Split(strings.TrimSpace(string(got)), "\n")
+			if len(lines) >= 2 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected the failed pre-start and the normal run, got %q", lines)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if lines[0] != "start abc123" {
+		t.Errorf("first invocation = %q, want \"start abc123\"", lines[0])
+	}
+	if lines[1] != "run --name m1 -p 5800:8080 image" {
+		t.Errorf("second invocation = %q, want the model's normal docker run cmd (the recovery)", lines[1])
 	}
 }
