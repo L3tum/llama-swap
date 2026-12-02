@@ -139,7 +139,11 @@ func TestServer_ModelProcessVramIncludesNamedDockerContainer(t *testing.T) {
 		return 800, nil
 	}
 
-	got := modelProcessVramMB(
+	// A fresh server has no cached entries, so the method behaves the
+	// same as a direct inspect here.
+	s := &Server{}
+	got := s.modelProcessVramMB(
+		"m1",
 		config.ModelConfig{Cmd: "docker run --rm --name llama-model image"},
 		700,
 		[]perf.GpuProcStat{
