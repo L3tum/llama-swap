@@ -626,25 +626,28 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 		if attachTarget == "" {
 			attachTarget = adoption.Ref
 		}
-		if adoption.NeedsStart {
-			// The container existed and matched the spec at plan time but
-			// was not running (e.g. "exited" after a host reboot). Starting
-			// it re-runs the entrypoint — the same fresh model load a cold
-			// start would do — without the "container name already in use"
-			// collision a new `docker run` would hit. docker/podman start is
-			// a no-op success on an already-running container, so this is
-			// safe even if the container started in the meantime.
-			p.proxyLogger.Infof("<%s> container %q was not running at plan time; starting it before attaching", p.id, attachTarget)
-			pstartCtx, pstartCancel := context.WithTimeout(startCtx, 60*time.Second)
-			preStart := exec.CommandContext(pstartCtx, adoption.Binary, "start", attachTarget)
-			preStart.Stdout = p.processLogger
-			preStart.Stderr = p.processLogger
-			if err := preStart.Run(); err != nil {
-				pstartCancel()
-				return startResult{err: fmt.Errorf("failed to start container %q before attach: %w", attachTarget, err)}
-			}
+		// Pre-start the container before waiting on it, whether or not the
+		// plan flagged it. `docker start` is a no-op success on an
+		// already-running container, so this only acts when the container
+		// was not running at plan time or died (or was removed) between
+		// plan and attach: it restarts the container — re-running its
+		// entrypoint, the same fresh model load a cold start would do —
+		// without the "container name already in use" collision a new
+		// `docker run` would hit, so the model recovers instead of staying
+		// stuck behind the dead container's name. When the container is
+		// gone the pre-start fails and the start fails with a clear
+		// error; the one-shot is spent, so the next start runs the normal
+		// cmd and the model loads.
+		p.proxyLogger.Infof("<%s> starting container %q before attaching (no-op if already running)", p.id, attachTarget)
+		pstartCtx, pstartCancel := context.WithTimeout(startCtx, 60*time.Second)
+		preStart := exec.CommandContext(pstartCtx, adoption.Binary, "start", attachTarget)
+		preStart.Stdout = p.processLogger
+		preStart.Stderr = p.processLogger
+		if err := preStart.Run(); err != nil {
 			pstartCancel()
+			return startResult{err: fmt.Errorf("failed to start container %q before attach: %w", attachTarget, err)}
 		}
+		pstartCancel()
 		p.proxyLogger.Infof("<%s> adopting existing container %q via %q wait %q", p.id, adoption.Ref, adoption.Binary, attachTarget)
 		args = []string{adoption.Binary, "wait", attachTarget}
 	}
@@ -1096,18 +1099,21 @@ type Adoption struct {
 	ContainerID string
 	// NeedsStart reports whether the container was not running at plan
 	// time (state "exited" or "created" — e.g. after a host reboot, where
-	// the daemon leaves a previously-running container "exited"). When
-	// true, the attach first runs `<Binary> start <target>` so the
-	// container is running before the wait binds to it. `docker start`
-	// succeeds as a no-op on an already-running container, so a container
-	// started in the window between plan and attach is harmless.
+	// the daemon leaves a previously-running container "exited"). The
+	// attach pre-starts the container before waiting on it either way —
+	// `docker start` is a no-op success on an already-running container
+	// and restarts one that died between plan and attach — so this field
+	// records the plan-time state (for logs and diagnostics) rather than
+	// changing attach behavior.
 	NeedsStart bool
 }
 
 // AdoptContainer arms a one-shot attach start: the first start of this
 // process runs `<a.Binary> wait <target>` instead of config.Cmd, tracking
-// the lifetime of a container that is already running (or that the attach
-// starts first when a.NeedsStart is set). The substitution happens at most
+// the lifetime of an existing container. The attach pre-starts the
+// container first (`<a.Binary> start <target>`), which is a no-op on an
+// already-running container and restarts one that was not running at plan
+// time or died between plan and attach. The substitution happens at most
 // once; after any stop the process starts with the normal cmd.
 //
 // It must be called before the first start can begin (e.g. during server
