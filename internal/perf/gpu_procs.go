@@ -61,10 +61,13 @@ func (p *ProcessStats) Start() {
 	if p.stopCancel != nil {
 		return
 	}
+	// Capture the interval under the lock: the goroutine reads it after
+	// Start's lock is released, so the value must be stable.
+	every := p.every
 	ctx, cancel := context.WithCancel(context.Background())
 	p.stopCancel = cancel
 	go func() {
-		ticker := time.NewTicker(p.every)
+		ticker := time.NewTicker(every)
 		defer ticker.Stop()
 		for {
 			select {
@@ -90,7 +93,9 @@ func (p *ProcessStats) Stop() {
 }
 
 // UpdateConfig applies a new performance config in place, e.g. after a hot
-// reload: it starts polling when enabled and stops it when disabled.
+// reload: it starts polling when enabled and stops it when disabled. While
+// enabled and running, a changed interval restarts the poller, because its
+// ticker keeps the interval captured at Start.
 func (p *ProcessStats) UpdateConfig(conf config.PerformanceConfig) {
 	every := conf.Every
 	if every < config.MinPerformanceEvery {
@@ -98,7 +103,8 @@ func (p *ProcessStats) UpdateConfig(conf config.PerformanceConfig) {
 	}
 
 	p.mu.Lock()
-	if every != p.every {
+	intervalChanged := every != p.every
+	if intervalChanged {
 		p.every = every
 		p.ring = ring.NewBuffer[[]GpuProcStat](procRingCapacity(every))
 	}
@@ -109,6 +115,12 @@ func (p *ProcessStats) UpdateConfig(conf config.PerformanceConfig) {
 		p.Start()
 	} else if conf.Disabled && running {
 		p.Stop()
+	} else if running && intervalChanged {
+		// Still enabled and running: restart so the live ticker picks up
+		// the new interval. Stop() drops the snapshots; the ring was
+		// already replaced above when the interval changed.
+		p.Stop()
+		p.Start()
 	}
 }
 
