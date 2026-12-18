@@ -276,13 +276,28 @@ type BuildInfo struct {
 // New constructs the selected local router, peer router, and HTTP handlers
 // using the supplied configuration and shared services.
 //
+// procStats provides the per-process GPU VRAM snapshot for model-status
+// annotations. It is shared across the Server instances created by hot
+// config reloads; nil disables the annotations.
+//
 // code serves llama-swap's own source over MCP. It is built once by the caller
 // and shared across reloads, so its checkout is fetched once per process; nil
 // leaves the code__* tools out.
 //
 // pause is shared across reloads too, so a reload keeps inference paused; nil
 // starts a fresh, unpaused state.
-func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, procStats *perf.ProcessStats, st store.Store, build BuildInfo, hardware *hw.HardwareSnapshot, refs *docagent.Docs, code *sourcecode.Provider, pause *PauseState) (*Server, error) {
+func New(
+	cfg config.Config,
+	logs *logmon.Group,
+	perfCtl *perf.Controller,
+	procStats *perf.ProcessStats,
+	st store.Store,
+	build BuildInfo,
+	hardware *hw.HardwareSnapshot,
+	refs *docagent.Docs,
+	code *sourcecode.Provider,
+	pause *PauseState,
+) (*Server, error) {
 	authHooks, err := auth.NewHooks(cfg.EffectiveAuth(), logs.ProxyLogs)
 	if err != nil {
 		return nil, fmt.Errorf("building auth hooks: %w", err)

@@ -42,9 +42,11 @@ type containerNameResolver struct {
 // not belong to a running container (or docker is unavailable). parentCache
 // is a per-request cache of host parent PIDs, shared between lookups.
 //
-// A refresh runs outside the lock so a wedged docker daemon cannot hold it
-// for ~10s; a lookup that arrives while one is in flight serves the current
-// roots instead of waiting. The TTL is 30s, so the staleness is bounded.
+// The refresh runs in its own goroutine so a wedged docker daemon (up to
+// ~10s of CLI time) never blocks the request. A lookup that arrives while a
+// refresh is in flight — or while docker is down — serves the current,
+// possibly stale, roots; a failed refresh keeps the previous roots and
+// only resets the TTL clock, which bounds the retry rate.
 func (r *containerNameResolver) nameFor(pid int, parentCache map[int]int) string {
 	if pid <= 0 {
 		return ""
@@ -52,16 +54,26 @@ func (r *containerNameResolver) nameFor(pid int, parentCache map[int]int) string
 
 	r.mu.Lock()
 	if time.Since(r.fetched) > containerNameTTL && !r.refreshing {
-		// Double-checked lock with an in-flight guard: whoever wins the
-		// refresh releases the lock while the docker calls run; the flag
-		// keeps concurrent lookups from starting a second one.
+		// Start the refresh in its own goroutine so the docker CLI calls
+		// never block this request; the flag keeps concurrent lookups
+		// from starting a second one.
 		r.refreshing = true
 		r.mu.Unlock()
-		roots := dockerContainerRoots()
+		go func() {
+			newRoots := dockerContainerRoots()
+			r.mu.Lock()
+			if newRoots != nil {
+				// Keep the previous roots on nil/failure: a wedged
+				// daemon must not throw away the working mapping.
+				r.roots = newRoots
+			}
+			// Reset the TTL clock even on failure so a wedged daemon
+			// cannot make every request pay for a fresh CLI spawn.
+			r.fetched = time.Now()
+			r.refreshing = false
+			r.mu.Unlock()
+		}()
 		r.mu.Lock()
-		r.roots = roots
-		r.fetched = time.Now()
-		r.refreshing = false
 	}
 	roots := r.roots
 	r.mu.Unlock()
@@ -154,6 +166,10 @@ func parseDockerContainerRoots(output string) map[int]string {
 
 // dockerCLIOutput runs the docker CLI with the given args and returns its
 // stdout.
+//
+// NOTE: dockerutil.Inspect (adoption planning) uses a 10s timeout; these
+// hot-path calls use short timeouts on purpose — do not "unify" them
+// without re-reading this note.
 func dockerCLIOutput(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

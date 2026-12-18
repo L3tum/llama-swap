@@ -249,6 +249,7 @@ func (s *Server) handleAPIUnloadModel(w http.ResponseWriter, r *http.Request) {
 // to requests.
 func (s *Server) handleAPIEngageGlobalLock(w http.ResponseWriter, r *http.Request) {
 	s.local.EngageLoadLock()
+	s.logs.ProxyLogs.Infof("global load lock engaged")
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]bool{"locked": true})
 }
@@ -256,6 +257,7 @@ func (s *Server) handleAPIEngageGlobalLock(w http.ResponseWriter, r *http.Reques
 // handleAPIReleaseGlobalLock disengages the global load lock.
 func (s *Server) handleAPIReleaseGlobalLock(w http.ResponseWriter, r *http.Request) {
 	s.local.ReleaseLoadLock()
+	s.logs.ProxyLogs.Infof("global load lock released")
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]bool{"locked": false})
 }
@@ -275,6 +277,7 @@ func (s *Server) handleAPILockModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.local.LockModel(realName)
+	s.logs.ProxyLogs.Infof("load lock engaged for model %q", realName)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]bool{"locked": true})
 }
@@ -293,6 +296,7 @@ func (s *Server) handleAPIUnlockModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.local.UnlockModel(realName)
+	s.logs.ProxyLogs.Infof("load lock released for model %q", realName)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]bool{"locked": false})
 }
@@ -860,6 +864,8 @@ func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 					case <-procUpdates:
 						sendModels()
 					case <-done:
+						return
+					case <-s.shutdownCtx.Done():
 						return
 					}
 				}
