@@ -673,6 +673,15 @@ func (b *baseRouter) LoadBlocked(modelID string) bool {
 	return b.globalLock || b.modelLocks[modelID]
 }
 
+// ModelLocked implements scheduler.Effects: true only for the model's own
+// per-model lock (the global lock is handled by LoadBlocked on the load
+// paths and never triggers an eviction).
+func (b *baseRouter) ModelLocked(modelID string) bool {
+	b.lockMu.RLock()
+	defer b.lockMu.RUnlock()
+	return b.modelLocks[modelID]
+}
+
 func (b *baseRouter) Shutdown(timeout time.Duration) error {
 	return b.ShutdownWithDetach(timeout, nil)
 }

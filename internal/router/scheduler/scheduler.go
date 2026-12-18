@@ -119,6 +119,12 @@ type Effects interface {
 	// engaged load lock (global or per-model). The scheduler consults it
 	// before starting or queueing a new load.
 	LoadBlocked(modelID string) bool
+
+	// ModelLocked reports whether modelID has its own per-model load lock
+	// engaged (the global lock is NOT included). The scheduler uses it to keep
+	// locked models out of eviction sets: a locked model keeps serving and
+	// must not be stopped to make room for another load.
+	ModelLocked(modelID string) bool
 }
 
 // New returns a Scheduler selected by conf.Routing.Scheduler.Use, configured

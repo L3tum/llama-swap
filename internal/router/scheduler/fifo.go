@@ -123,7 +123,7 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 	}
 
 	running := s.runningSet(req.Model)
-	evict := s.planner.EvictionFor(req.Model, running, s.inFlight)
+	evict := s.evictFor(req.Model, running)
 
 	// (3) Fast path: ready, nothing to evict, and nobody is evicting us.
 	if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
@@ -305,7 +305,7 @@ func (s *FIFO) Evictions(targets []string) map[string]Eviction {
 			out[target] = Eviction{State: state}
 			continue
 		}
-		evict := s.planner.EvictionFor(target, s.runningSet(target), s.inFlight)
+		evict := s.evictFor(target, s.runningSet(target))
 		var cost int64
 		for _, id := range evict {
 			cost += s.costs[id]
@@ -479,7 +479,7 @@ func (s *FIFO) drainQueue() {
 			continue
 		}
 		running := s.runningSet(req.Model)
-		evict := s.planner.EvictionFor(req.Model, running, s.inFlight)
+		evict := s.evictFor(req.Model, running)
 		if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
 			s.logger.Debugf("%s: queued request for model %s now served fast-path", s.name, req.Model)
 			s.grantHandler(req, req.Model)
@@ -507,6 +507,28 @@ func (s *FIFO) drainQueue() {
 	}
 	s.queued = remaining
 	broadcastQueuePositions(s.queued)
+}
+
+// evictFor plans the eviction set for target and drops models that carry
+// their own load lock: evicting a locked model would contradict the
+// operator's keep-serving intent. A request that then has no eviction
+// candidate simply stays queued (or is refused) — never evicts the lock.
+func (s *FIFO) evictFor(target string, running []string) []string {
+	evict := s.planner.EvictionFor(target, running, s.inFlight)
+	lockedFound := false
+	filtered := make([]string, 0, len(evict))
+	for _, id := range evict {
+		if id != target && s.effects.ModelLocked(id) {
+			s.logger.Infof("%s: model %s is locked; not evicting it to load %s", s.name, id, target)
+			lockedFound = true
+			continue
+		}
+		filtered = append(filtered, id)
+	}
+	if !lockedFound {
+		return evict
+	}
+	return filtered
 }
 
 // runningSet is the live model set handed to the Swapper: every process the

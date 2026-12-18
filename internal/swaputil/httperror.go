@@ -154,6 +154,7 @@ func (e ConcurrencyLimitError) message() string {
 // ModelLockedError is an HTTPError for a 423 rejection of a request that
 // would load a model whose load is locked (globally or per model).
 type ModelLockedError struct {
+	// ModelID is the model whose load lock refused the request.
 	ModelID string
 }
 

@@ -1018,6 +1018,39 @@ func TestBaseRouter_LockState(t *testing.T) {
 	}
 }
 
+// TestBaseRouter_ModelLocked verifies ModelLocked reports only the model's
+// own per-model lock: the global lock never counts as a per-model lock, and
+// unlocking clears it.
+func TestBaseRouter_ModelLocked(t *testing.T) {
+	b := newTestBase(t, map[string]process.Process{
+		"a": newFakeProcess("a"),
+		"b": newFakeProcess("b"),
+	}, &stubPlanner{})
+
+	if b.ModelLocked("a") || b.ModelLocked("b") {
+		t.Fatal("fresh router should report no model locks")
+	}
+
+	b.EngageLoadLock()
+	if b.ModelLocked("a") || b.ModelLocked("b") {
+		t.Fatal("global lock must not count as a per-model lock")
+	}
+
+	b.LockModel("a")
+	if !b.ModelLocked("a") {
+		t.Fatal("ModelLocked(a)=false after LockModel(a)")
+	}
+	if b.ModelLocked("b") {
+		t.Fatal("ModelLocked(b)=true but only a is locked")
+	}
+
+	b.UnlockModel("a")
+	b.ReleaseLoadLock()
+	if b.ModelLocked("a") {
+		t.Fatal("ModelLocked(a)=true after UnlockModel")
+	}
+}
+
 // TestBaseRouter_LockEvents verifies a real lock-state change emits exactly
 // one LoadChangedEvent and that no-op toggles stay quiet.
 func TestBaseRouter_LockEvents(t *testing.T) {

@@ -59,6 +59,7 @@ type fakeEffects struct {
 	states       map[string]process.ProcessState // model -> state; missing => not handled
 	serveResult  map[string]bool                 // GrantServe return per model (default true)
 	blocked      map[string]bool                 // LoadBlocked per model
+	locked       map[string]bool                 // ModelLocked (per-model lock) per model
 	lastServeReq HandlerReq
 
 	starts    []startRec
@@ -73,6 +74,7 @@ func newFakeEffects() *fakeEffects {
 		serveResult: map[string]bool{},
 		cancelled:   map[uint64]bool{},
 		blocked:     map[string]bool{},
+		locked:      map[string]bool{},
 	}
 }
 
@@ -127,6 +129,10 @@ func (f *fakeEffects) StopProcesses(timeout time.Duration, ids []string) {
 
 func (f *fakeEffects) LoadBlocked(modelID string) bool {
 	return f.blocked[modelID]
+}
+
+func (f *fakeEffects) ModelLocked(modelID string) bool {
+	return f.locked[modelID]
 }
 
 // served counts grants that handed modelID a handler and were received.
@@ -1252,5 +1258,123 @@ func TestFIFO_LoadLocked_DrainQueueRejectsWhileEngaged(t *testing.T) {
 	assertAdmitted(t, newReq)
 	if got := eff.startsFor("b"); got != 1 {
 		t.Fatalf("StartSwap(b)=%d want 1 after unlock", got)
+	}
+}
+
+// TestFIFO_LockedModelNotEvicted verifies a running model that carries its
+// own load lock drops out of the eviction set when another model's load
+// would evict it: the scheduler's eviction plan and the swap that actually
+// starts both leave the locked model out, and the locked model keeps serving.
+func TestFIFO_LockedModelNotEvicted(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["a"] = process.StateReady // a is running
+	eff.states["b"] = process.StateStopped
+	eff.locked["a"] = true  // a's per-model load lock is engaged
+	eff.blocked["a"] = true // ...so LoadBlocked(a) reports it too
+	s := newFIFO(&stubPlanner{evict: map[string][]string{"b": {"a"}}}, eff)
+
+	// The scheduler's eviction report already excludes the locked model.
+	evs := s.Evictions([]string{"b"})
+	if got := evs["b"].Models; len(got) != 0 {
+		t.Fatalf("Evictions(b).Models=%v want [] (locked model excluded)", got)
+	}
+
+	// a keeps serving on the fast path while locked.
+	s.OnRequest(req("a"))
+	if got := eff.served("a"); got != 1 {
+		t.Fatalf("served(a)=%d want 1 (locked model keeps serving)", got)
+	}
+
+	// b's load would evict a: the swap starts, but without stopping the
+	// locked model.
+	s.OnRequest(req("b"))
+	if got := eff.startsFor("b"); got != 1 {
+		t.Fatalf("StartSwap(b)=%d want 1", got)
+	}
+	if got := eff.starts[len(eff.starts)-1].evict; len(got) != 0 {
+		t.Fatalf("b swap evict=%v want [] (locked model a must not be evicted)", got)
+	}
+}
+
+// TestFIFO_UnlockedModelIsEvicted is the regression guard for
+// TestFIFO_LockedModelNotEvicted: without the per-model lock the same request
+// evicts the running model exactly as before.
+func TestFIFO_UnlockedModelIsEvicted(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["a"] = process.StateReady
+	eff.states["b"] = process.StateStopped
+	s := newFIFO(&stubPlanner{evict: map[string][]string{"b": {"a"}}}, eff)
+
+	s.OnRequest(req("b"))
+	if got := eff.startsFor("b"); got != 1 {
+		t.Fatalf("StartSwap(b)=%d want 1", got)
+	}
+	if got := eff.starts[len(eff.starts)-1].evict; len(got) != 1 || got[0] != "a" {
+		t.Fatalf("b swap evict=%v want [a] (unlocked model evicts as before)", got)
+	}
+}
+
+// TestFIFO_LockedTargetRefusedByLoadBlocked verifies the eviction filter does
+// not change the target's own lock semantics: a request for the locked model
+// is still refused by the LoadBlocked step and never starts a swap.
+func TestFIFO_LockedTargetRefusedByLoadBlocked(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["a"] = process.StateStopped
+	eff.locked["a"] = true
+	eff.blocked["a"] = true
+	s := newFIFO(&stubPlanner{}, eff)
+
+	r := req("a")
+	s.OnRequest(r)
+	assertAdmitted(t, r)
+	if got := eff.startsFor("a"); got != 0 {
+		t.Fatalf("StartSwap(a)=%d want 0 (locked target is refused)", got)
+	}
+	if got := eff.errored("a"); got != 1 {
+		t.Fatalf("errored(a)=%d want 1", got)
+	}
+	assertModelLockedErr(t, eff.lastError("a"), "a")
+}
+
+// TestFIFO_LockedModelNotEvictedOnQueueSweep verifies the filter also applies
+// when a queued request is re-evaluated by the queue sweep (OnLocksChanged
+// and swap-completion drains): the locked model drops out of the eviction set
+// at drain time, so the request proceeds with the remaining victims only.
+func TestFIFO_LockedModelNotEvictedOnQueueSweep(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["a"] = process.StateStopped
+	eff.states["b"] = process.StateStopped
+	eff.states["x"] = process.StateStopped
+	// Loading b evicts x and a.
+	s := newFIFO(&stubPlanner{evict: map[string][]string{"b": {"x", "a"}}}, eff)
+
+	s.OnRequest(req("x")) // StartSwap(x)
+	s.OnRequest(req("b")) // would evict x, which is loading -> queue
+	if got := len(s.queued); got != 1 {
+		t.Fatalf("queue len=%d want 1", got)
+	}
+
+	// Lock a while b waits: the sweep must keep b queued (x's swap is still
+	// in flight) and must not start b yet.
+	eff.locked["a"] = true
+	eff.blocked["a"] = true
+	s.OnLocksChanged()
+	if got := len(s.queued); got != 1 {
+		t.Fatalf("queue len=%d want 1 (b still collides with x's swap)", got)
+	}
+	if got := eff.startsFor("b"); got != 0 {
+		t.Fatalf("StartSwap(b)=%d want 0 while x is still loading", got)
+	}
+
+	// x finishes and its request drains: b may now start, and a is still
+	// filtered out of its eviction set.
+	eff.states["x"] = process.StateReady
+	s.OnSwapDone(eff.swapDone("x", nil))
+	s.OnServeDone(ServeDoneEvent{ModelID: "x"})
+	if got := eff.startsFor("b"); got != 1 {
+		t.Fatalf("StartSwap(b)=%d want 1 after x drained", got)
+	}
+	if got := eff.starts[len(eff.starts)-1].evict; len(got) != 1 || got[0] != "x" {
+		t.Fatalf("b swap evict=%v want [x] (locked model a filtered from queue sweep)", got)
 	}
 }

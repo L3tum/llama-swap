@@ -1,10 +1,10 @@
 ---
 title: Automatic model unloading with ttl
-summary: How ttl, globalTTL, unloadTimeout and Docker cmdStop interact, plus how to unload on demand or pause inference.
+summary: How ttl, globalTTL, unloadTimeout and Docker cmdStop interact, plus how to unload on demand, pause inference, or engage load locks.
 category: guides
-tags: [ttl, unload, vram, memory, idle, docker, container, cmd-stop, pause, resume, gaming]
+tags: [ttl, unload, vram, memory, idle, docker, container, cmd-stop, pause, resume, gaming, lock]
 config_keys: [globalTTL, unloadTimeout, models.*.ttl, models.*.unloadTimeout, models.*.cmdStop, models.*.compat.ignoreWebsockets]
-updated: 2026-11-04
+updated: 2026-12-18
 ---
 
 # Automatic model unloading with ttl
@@ -105,6 +105,20 @@ While paused, every request for a local model (`/v1/...`, `/upstream/...`,
 `all inference is paused`, and startup preloading is skipped. Requests that
 are running when you pause are stopped with their model. Peer models are not
 affected. A config reload keeps the pause; restarting llama-swap clears it.
+
+## Load locks
+
+Load locks block llama-swap from loading models, unlike pausing they leave
+running models alone. A per-model load lock — the lock button in the UI's
+model list, or `POST /api/models/lock/{model}` — blocks new loads of that
+model **and** eviction of that model while engaged: requests for the model
+get a `423`, and another model's load will not stop it to make room; a
+running instance keeps serving. The global load lock
+(`POST /api/lock`) blocks new loads of every model but does not protect
+running models from eviction. Locks are runtime state of the active router,
+not config: a hot config reload creates a new router, so all locks are
+released. Engaging and releasing locks is logged at info level in the proxy
+log.
 
 ## Picking a value
 
