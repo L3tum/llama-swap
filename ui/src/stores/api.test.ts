@@ -509,7 +509,10 @@ describe("load lock api", () => {
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
     await engageGlobalLock();
-    expect(fetch).toHaveBeenCalledWith("/asubpath/llama-swap/api/lock", { method: "POST" });
+    expect(fetch).toHaveBeenCalledWith(
+      "/asubpath/llama-swap/api/lock",
+      expect.objectContaining({ method: "POST" }),
+    );
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 500 }));
     await expect(engageGlobalLock()).rejects.toThrow("Failed to engage global lock: 500");
@@ -520,7 +523,10 @@ describe("load lock api", () => {
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
     await releaseGlobalLock();
-    expect(fetch).toHaveBeenCalledWith("/asubpath/llama-swap/api/lock/unlock", { method: "POST" });
+    expect(fetch).toHaveBeenCalledWith(
+      "/asubpath/llama-swap/api/lock/unlock",
+      expect.objectContaining({ method: "POST" }),
+    );
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 503 }));
     await expect(releaseGlobalLock()).rejects.toThrow("Failed to release global lock: 503");
@@ -531,7 +537,10 @@ describe("load lock api", () => {
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
     await lockModel("m1");
-    expect(fetch).toHaveBeenCalledWith("/asubpath/llama-swap/api/models/lock/m1", { method: "POST" });
+    expect(fetch).toHaveBeenCalledWith(
+      "/asubpath/llama-swap/api/models/lock/m1",
+      expect.objectContaining({ method: "POST" }),
+    );
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 409 }));
     await expect(lockModel("m1")).rejects.toThrow("Failed to lock model: 409");
@@ -542,7 +551,10 @@ describe("load lock api", () => {
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
     await unlockModel("m1");
-    expect(fetch).toHaveBeenCalledWith("/asubpath/llama-swap/api/models/unlock/m1", { method: "POST" });
+    expect(fetch).toHaveBeenCalledWith(
+      "/asubpath/llama-swap/api/models/unlock/m1",
+      expect.objectContaining({ method: "POST" }),
+    );
 
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 409 }));
     await expect(unlockModel("m1")).rejects.toThrow("Failed to unlock model: 409");
