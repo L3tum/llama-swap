@@ -23,10 +23,6 @@ type adoptedModel struct {
 	// reference, so it cannot drift onto a different container that later
 	// reuses the name (container IDs are never reused).
 	ContainerID string
-	// NeedsStart is true when the container was not running at plan time
-	// (state "exited" or "created" — e.g. after a host reboot). The attach
-	// starts the container before waiting on it.
-	NeedsStart bool
 }
 
 // adoptionPlan is the result of comparing the adopt-enabled models against
@@ -90,7 +86,7 @@ func planAdoption(ctx context.Context, cfg config.Config, proxyLog *logmon.Monit
 	for i, id := range adoptIDs {
 		r := results[i]
 		if r.spec != nil {
-			plan.Adopted[id] = &adoptedModel{Spec: r.spec, ContainerID: r.containerID, NeedsStart: r.needsStart}
+			plan.Adopted[id] = &adoptedModel{Spec: r.spec, ContainerID: r.containerID}
 			if ref, err := r.spec.ContainerRef(); err == nil {
 				if r.needsStart {
 					proxyLog.Infof("model %s: adopting existing container %q (not running; it will be started on attach)", id, ref)
@@ -112,8 +108,8 @@ func planAdoption(ctx context.Context, cfg config.Config, proxyLog *logmon.Monit
 // cmd would create and reports either the spec and container ID to attach
 // to or a decline reason. A container that exists and matches the spec but
 // is not running (state "exited" or "created") is adopted too, with
-// needsStart set so the attach starts it first. It never returns a spec
-// with a decline reason set.
+// needsStart set so the plan logs that the attach will start it first. It
+// never returns a spec with a decline reason set.
 func evaluateAdoption(ctx context.Context, mc config.ModelConfig) (spec *dockerutil.RunSpec, containerID string, needsStart bool, declined string) {
 	specParsed, err := dockerutil.ParseRun(mc.Cmd)
 	if err != nil {
@@ -173,7 +169,7 @@ func (s *Server) applyAdoption(plan *adoptionPlan) {
 			s.logs.ProxyLogs.Warnf("model %s: adoption skipped, container reference unavailable: %v", id, err)
 			continue
 		}
-		a.AdoptContainer(process.Adoption{Binary: model.Spec.Binary, Ref: ref, ContainerID: model.ContainerID, NeedsStart: model.NeedsStart})
+		a.AdoptContainer(process.Adoption{Binary: model.Spec.Binary, Ref: ref, ContainerID: model.ContainerID})
 	}
 
 	if s.pause.Paused() {

@@ -1,16 +1,19 @@
 package process
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/logmon"
 )
 
 // writeFakeDocker writes a shell script that records its arguments and
@@ -62,6 +65,12 @@ func writeFakeDockerBehavior(t *testing.T, argsFile string, waitExitAfter time.D
 echo "$@" >> %q
 if [ "$1" = "start" ]; then
     exit 0
+fi
+if [ "$1" = "inspect" ]; then
+    # No such container: the faked containers never really existed, so
+    # the name-collision probe after a wait exit finds a freed name.
+    echo "Error: No such object: $4" >&2
+    exit 1
 fi
 if [ "$1" = "wait" ]; then
 %s
@@ -376,12 +385,12 @@ func TestProcessCommand_AdoptFallbackAfterWaitExit(t *testing.T) {
 		got, err := os.ReadFile(argsFile)
 		if err == nil {
 			lines = strings.Split(strings.TrimSpace(string(got)), "\n")
-			if len(lines) >= 3 {
+			if len(lines) >= 4 {
 				break
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("expected three fake docker invocations, got %q", lines)
+			t.Fatalf("expected four fake docker invocations, got %q", lines)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -391,8 +400,15 @@ func TestProcessCommand_AdoptFallbackAfterWaitExit(t *testing.T) {
 	if lines[1] != "wait m1" {
 		t.Errorf("second invocation = %q, want \"wait m1\"", lines[1])
 	}
-	if lines[2] != "run --name m1 -p 5800:8080 image" {
-		t.Errorf("third invocation = %q, want the real docker run cmd", lines[2])
+	// The wait client exited on its own, so the run loop probes the
+	// container's status for the dead-container name collision before the
+	// fallback start. Here the faked container is "gone", so the probe
+	// finds a freed name and the next normal start is clean.
+	if lines[2] != "inspect --format {{.State.Status}} m1" {
+		t.Errorf("third invocation = %q, want the name-collision status probe", lines[2])
+	}
+	if lines[3] != "run --name m1 -p 5800:8080 image" {
+		t.Errorf("fourth invocation = %q, want the real docker run cmd", lines[3])
 	}
 }
 
@@ -482,11 +498,13 @@ func TestProcessCommand_AdoptContainer_BindsToContainerID(t *testing.T) {
 	}
 }
 
-// TestProcessCommand_AdoptNeedsStart verifies that when the plan reports
-// the container was not running (e.g. "exited" after a host reboot), the
-// attach runs `<binary> start <target>` before `<binary> wait <target>`,
-// in that order, binding both to the container ID.
-func TestProcessCommand_AdoptNeedsStart(t *testing.T) {
+// TestProcessCommand_AdoptPreStartsContainer verifies that the attach
+// pre-starts the container before waiting on it, unconditionally:
+// `<binary> start <target>` then `<binary> wait <target>`, in that order,
+// binding both to the container ID. `docker start` is a no-op success on
+// an already-running container and restarts one that was not running at
+// plan time (e.g. "exited" after a host reboot).
+func TestProcessCommand_AdoptPreStartsContainer(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake docker script requires POSIX sh")
 	}
@@ -500,7 +518,7 @@ func TestProcessCommand_AdoptNeedsStart(t *testing.T) {
 		CheckEndpoint: "none",
 	})
 
-	p.AdoptContainer(Adoption{Binary: fakeDocker, Ref: "m1", ContainerID: "abc123", NeedsStart: true})
+	p.AdoptContainer(Adoption{Binary: fakeDocker, Ref: "m1", ContainerID: "abc123"})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -532,10 +550,10 @@ func TestProcessCommand_AdoptNeedsStart(t *testing.T) {
 	}
 }
 
-// TestProcessCommand_AdoptNeedsStartFailureFailsStart verifies that a failed
+// TestProcessCommand_AdoptPreStartFailureFailsStart verifies that a failed
 // `docker start` (e.g. the container was removed between plan and attach)
 // fails the model start with a clear error and never runs the wait attach.
-func TestProcessCommand_AdoptNeedsStartFailureFailsStart(t *testing.T) {
+func TestProcessCommand_AdoptPreStartFailureFailsStart(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake docker script requires POSIX sh")
 	}
@@ -561,7 +579,7 @@ while :; do sleep 0.2; done
 		CheckEndpoint: "none",
 	})
 
-	p.AdoptContainer(Adoption{Binary: fake, Ref: "m1", ContainerID: "abc123", NeedsStart: true})
+	p.AdoptContainer(Adoption{Binary: fake, Ref: "m1", ContainerID: "abc123"})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -584,8 +602,8 @@ while :; do sleep 0.2; done
 }
 
 // TestProcessCommand_AdoptContainerDiedBeforeAttach covers the
-// plan→attach window: the container was running at plan time
-// (NeedsStart=false) but exited before the attach and still exists. The
+// plan→attach window: the container was running at plan time but exited
+// before the attach and still exists. The
 // attach pre-starts the container (re-running its entrypoint — the same
 // fresh model load a cold start would do) and then waits on it, so the
 // model loads instead of getting stuck behind the dead container's name
@@ -606,7 +624,7 @@ func TestProcessCommand_AdoptContainerDiedBeforeAttach(t *testing.T) {
 		CheckEndpoint: "none",
 	})
 
-	// NeedsStart is false: the container was running at plan time.
+	// The container was running at plan time.
 	p.AdoptContainer(Adoption{Binary: fakeDocker, Ref: "m1", ContainerID: "abc123"})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -675,7 +693,7 @@ while :; do sleep 0.2; done
 		CheckEndpoint: "none",
 	})
 
-	// NeedsStart is false: the container was running at plan time.
+	// The container was running at plan time.
 	p.AdoptContainer(Adoption{Binary: fake, Ref: "m1", ContainerID: "abc123"})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -719,5 +737,129 @@ while :; do sleep 0.2; done
 	}
 	if lines[1] != "run --name m1 -p 5800:8080 image" {
 		t.Errorf("second invocation = %q, want the model's normal docker run cmd (the recovery)", lines[1])
+	}
+}
+
+// captureWriter is an io.Writer that keeps everything written to it,
+// guarded so the process's concurrent log writes cannot race. It lets a
+// test build a ProcessCommand with a capturing logger instead of
+// io.Discard.
+type captureWriter struct {
+	mu  sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (c *captureWriter) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *captureWriter) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+// TestProcessCommand_AttachExitLogsNameCollision covers the dead-container
+// name collision: the adopted container dies after the attach is
+// established, so the `docker wait` client exits on its own and the model
+// goes to StateStopped. The dead container still owns its name, so the
+// next normal start would fail with "container name already in use": the
+// run loop must probe the container's status (`<binary> inspect --format
+// {{.State.Status}} <ref>`) and log an actionable warning naming the
+// exact `<binary> rm <ref>` recovery command.
+//
+// Both halves are asserted here: the fake docker's argv log shows the
+// inspect call after the wait exit, and the captured proxy log shows the
+// warn line itself.
+func TestProcessCommand_AttachExitLogsNameCollision(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker script requires POSIX sh")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "docker.args")
+	fake := filepath.Join(t.TempDir(), "docker")
+	script := fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %q
+if [ "$1" = "start" ]; then
+    exit 0
+fi
+if [ "$1" = "wait" ]; then
+    # The container "dies" shortly after the attach is established: the
+    # wait client exits on its own.
+    sleep 0.4
+    exit 0
+fi
+if [ "$1" = "inspect" ] && [ "$4" = "m1" ]; then
+    # The container still exists but is no longer running.
+    echo "exited"
+    exit 0
+fi
+exit 1
+`, argsFile)
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake docker: %v", err)
+	}
+
+	// The collision warning goes to the proxy logger, so build the process
+	// with a capturing logger instead of io.Discard to assert on it.
+	capture := &captureWriter{buf: &bytes.Buffer{}}
+	logger := logmon.NewWriter(capture)
+	p, err := New(context.Background(), t.Name(), config.ModelConfig{
+		Cmd:           "docker run --name m1 -p 5800:8080 image",
+		Proxy:         "http://127.0.0.1:1",
+		CheckEndpoint: "none",
+	}, logger, logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	p.AdoptContainer(Adoption{Binary: fake, Ref: "m1"})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.EnsureReady(ctx, testStartTimeout); err != nil {
+		t.Fatalf("EnsureReady: %v", err)
+	}
+
+	// The container dies shortly after the attach; the wait client exits
+	// on its own and the process must end up Stopped.
+	waitForState(t, p, StateStopped)
+
+	// The collision probe must have run against the fake docker with the
+	// status format, after the wait exit.
+	deadline := time.Now().Add(5 * time.Second)
+	var got string
+	for {
+		b, readErr := os.ReadFile(argsFile)
+		if readErr == nil {
+			got = string(b)
+			if strings.Contains(got, "inspect --format {{.State.Status}} m1") {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fake docker never received the status probe after the wait exit; argv log = %q", got)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// And the warning must fire (not just the probe): it names the
+	// collision and the exact recovery command.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		out := capture.String()
+		if strings.Contains(out, "container name already in use") && strings.Contains(out, ` rm "m1"`) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("name-collision warning never logged; log = %q", out)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(capture.String(), "[WARN]") {
+		t.Errorf("collision message was not logged at warn level; log = %q", capture.String())
 	}
 }

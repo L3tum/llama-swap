@@ -246,9 +246,20 @@ What goes wrong:
   to whoever started it — so the container keeps running and keeps owning
   its name: every subsequent start runs the model's `docker run` and
   fails with "container name already in use" until you remove it.
-  Recovery is manual: `docker stop <name>` or `docker rm -f <name>`, then
-  the model cold-starts normally. llama-swap logs this situation with the
-  exact removal command.
+  Recovery is manual, and only removing the container releases the name:
+  `docker stop <name>` leaves the container (and its name) in place, so
+  use `docker rm -f <name>` — the container is still running in this
+  scenario, so the force flag is required; plain `docker rm <name>` works
+  once it has been stopped. Then the model cold-starts normally.
+  llama-swap logs this situation with the exact removal command.
+
+**Adopted containers can keep running with no one watching.** On a
+config reload and on llama-swap's own shutdown, llama-swap detaches from
+adopted containers instead of stopping them — it kills only the local
+`docker wait` client and never runs `cmdStop` — so the container keeps
+running and holding its VRAM until the next startup adopts it or you stop
+it by hand (`docker stop <name>`). If a model must not outlive
+llama-swap, drop `adopt: true`.
 
 Adoption happens once, at server construction. After that the model behaves
 like any other: `ttl` unloads it by running `cmdStop` as usual, and manual

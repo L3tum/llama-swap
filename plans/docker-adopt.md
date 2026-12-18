@@ -46,7 +46,7 @@ fixes were applied on top of the design above:
 - **Eager attach respects the pause gate.** `applyAdoption` skips the
   background `EnsureReady` while inference is paused; the model starts
   lazily on resume (the one-shot `adoptArmed` flag makes this trivial).
-- **Command preprocessing has one implementation.** `dockerutil`
+- **Command preprocessing has one implementation.** `cmdutil`
   exports `SplitCommand`; `config.SanitizeCommand` delegates to it, so
   what adoption matches against and what actually executes can never
   diverge. `ParseRun` keeps the binary as written (path-qualified
@@ -398,7 +398,7 @@ truth.
 | Model removed from config on reload | Old server stops it normally (docker stop); container gone |
 | Model renamed on reload | Old container stopped by old server's CmdStop; new ID adopts only if a matching container with the new name runs |
 | `${PORT}` reassignment after adding/removing models | `-p` bindings differ → mismatch → decline → restart (correct) |
-| Container dies on its own while adopted | `docker wait` exits → StateStopped → next request normal start |
+| Container dies on its own while adopted | The `docker wait` client exits → StateStopped. The dead container still owns its name, so the next normal start fails with "container name already in use" until it is removed — llama-swap logs an actionable warning with the exact `docker rm <name>` recovery command when the attach client exits |
 | Health check times out during attach | Only the local `docker wait` client is killed; CmdStop never runs (the container is not this start's to stop). If the container is broken it keeps running and owning its name — remove it manually to escape the "name already in use" dead end (see the KB guide's "What goes wrong") |
 | Rapid double reload | Existing `reloading` guard; second reload re-plans against the now-active server |
 | `adopt: true` on non-docker cmd / without `--name`/`--cidfile` | Config load error (strict, per decision) |

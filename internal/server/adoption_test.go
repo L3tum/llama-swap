@@ -173,20 +173,14 @@ func TestServer_PlanAdoption(t *testing.T) {
 
 	plan := planAdoption(context.Background(), cfg, logmon.NewWriter(io.Discard))
 
-	if m, ok := plan.Adopted["good"]; !ok {
+	if _, ok := plan.Adopted["good"]; !ok {
 		t.Errorf("good not adopted; declined = %v", plan.Declined)
-	} else if m.NeedsStart {
-		t.Errorf("good NeedsStart = true, want false (container is running)")
 	}
-	if m, ok := plan.Adopted["exitd"]; !ok {
+	if _, ok := plan.Adopted["exitd"]; !ok {
 		t.Errorf("exitd not adopted (an exited container with a matching spec must be adopted so the attach can start it); declined = %v", plan.Declined)
-	} else if !m.NeedsStart {
-		t.Errorf("exitd NeedsStart = false, want true (container is not running)")
 	}
-	if m, ok := plan.Adopted["createdc"]; !ok {
+	if _, ok := plan.Adopted["createdc"]; !ok {
 		t.Errorf("createdc not adopted (a created container with a matching spec must be adopted so the attach can start it); declined = %v", plan.Declined)
-	} else if !m.NeedsStart {
-		t.Errorf("createdc NeedsStart = false, want true (container is not running)")
 	}
 	if reason, ok := plan.Declined["pausedc"]; !ok || !strings.Contains(reason, "not running") {
 		t.Errorf("pausedc declined with %q, want mention of 'not running' (docker cannot start a paused container)", reason)
@@ -301,7 +295,7 @@ func TestServer_NewAppliesAdoption(t *testing.T) {
 
 // TestServer_NewAppliesAdoptionStartsExitedContainer verifies the
 // restart-after-host-reboot flow: the container exists with the right spec
-// but is "exited", so the plan adopts it with NeedsStart and the attach
+// but is "exited", so the plan adopts it and the attach
 // runs `docker start <id>` before `docker wait <id>`.
 func TestServer_NewAppliesAdoptionStartsExitedContainer(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -340,12 +334,8 @@ func TestServer_NewAppliesAdoptionStartsExitedContainer(t *testing.T) {
 	t.Cleanup(func() { _ = s.Shutdown(time.Second) })
 
 	plan := s.adoption
-	m, ok := plan.Adopted["m1"]
-	if !ok {
+	if _, ok := plan.Adopted["m1"]; !ok {
 		t.Fatalf("m1 not in the adoption plan: declined = %v", plan.Declined)
-	}
-	if !m.NeedsStart {
-		t.Fatalf("m1 NeedsStart = false, want true (container is exited)")
 	}
 
 	// The eager attach (start + wait) must bring the model to StateReady.

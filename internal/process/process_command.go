@@ -175,6 +175,16 @@ type ProcessCommand struct {
 	adoptMu    sync.Mutex
 	adoptArmed bool
 	adopt      Adoption
+
+	// attach identifies the container behind the tracked process when it
+	// is an attach start's `<binary> wait <target>` client. Set by doStart
+	// when the attach client starts, cleared by whatever path lets that
+	// process go (self-exit, Stop, detach, shutdown, or an aborted start),
+	// so the start goroutine and the run loop need a lock. The run loop's
+	// self-exit path uses it to detect the dead-container name collision
+	// (checkAttachNameCollision).
+	attachMu sync.Mutex
+	attach   attachInfo
 }
 
 // detachReq asks the run loop to kill the tracked child process without
@@ -335,6 +345,7 @@ func (p *ProcessCommand) run() {
 				cmd = nil
 				cmdDone = nil
 				cmdCancel = nil
+				p.takeAttach()
 			}
 			notifyWaiters(fmt.Errorf("[%s] shutdown", p.id))
 			respondRun(fmt.Errorf("[%s] shutdown", p.id))
@@ -352,8 +363,17 @@ func (p *ProcessCommand) run() {
 			cmdDone = nil
 			cmdCancel = nil
 			p.handler.Store(nil)
+			// A cmdDone observed at this select is an unmanaged exit: every
+			// path that kills the process (Stop, detach, shutdown) holds the
+			// loop inside its teardown until cmdDone closes, so the tracked
+			// process died on its own. When it was an attach start's
+			// `<binary> wait` client, the container it tracked died with it:
+			// probe for the dead-container name collision, then clear the
+			// record.
+			attach := p.takeAttach()
 			setState(StateStopped)
 			p.proxyLogger.Warnf("<%s> upstream process exited unexpectedly", p.id)
+			p.checkAttachNameCollision(attach)
 			// Safety net: readyWaiters is normally empty here because
 			// WaitReady is answered immediately while StateReady. Notifying
 			// anyway keeps the invariant that no transition into a settled
@@ -482,6 +502,7 @@ func (p *ProcessCommand) run() {
 				if res.cmd != nil {
 					p.killProcess(res.cmd, res.cancel, res.cmdDone, stop.timeout)
 				}
+				p.takeAttach()
 				setState(StateStopped)
 				notifyWaiters(ErrStartAborted)
 				req.respond <- ErrStartAborted
@@ -510,6 +531,7 @@ func (p *ProcessCommand) run() {
 					// client dies here — without CmdStop.
 					p.killProcessNoStop(res.cmd, res.cancel, res.cmdDone, detachGraceTimeout)
 				}
+				p.takeAttach()
 				p.detachAbort.Store(false)
 				setState(StateStopped)
 				notifyWaiters(fmt.Errorf("[%s] detached", p.id))
@@ -531,6 +553,7 @@ func (p *ProcessCommand) run() {
 				if res.cmd != nil {
 					p.killProcess(res.cmd, res.cancel, res.cmdDone, parentCancelGraceTimeout)
 				}
+				p.takeAttach()
 				notifyWaiters(fmt.Errorf("[%s] shutdown", p.id))
 				respondRun(fmt.Errorf("[%s] shutdown", p.id))
 				return
@@ -553,6 +576,7 @@ func (p *ProcessCommand) run() {
 				cmdDone = nil
 				cmdCancel = nil
 				p.handler.Store(nil)
+				p.takeAttach()
 				setState(StateStopped)
 				notifyWaiters(fmt.Errorf("[%s] detached", p.id))
 				respondRun(nil)
@@ -569,6 +593,7 @@ func (p *ProcessCommand) run() {
 				cmdDone = nil
 				cmdCancel = nil
 				p.handler.Store(nil)
+				p.takeAttach()
 			}
 			// Stop is a no-op (and not an error) when already Stopped — this
 			// is what makes it idempotent for callers that don't track state.
@@ -650,6 +675,7 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 		pstartCancel()
 		p.proxyLogger.Infof("<%s> adopting existing container %q via %q wait %q", p.id, adoption.Ref, adoption.Binary, attachTarget)
 		args = []string{adoption.Binary, "wait", attachTarget}
+		p.setAttach(attachInfo{binary: adoption.Binary, target: attachTarget, ref: adoption.Ref})
 	}
 
 	proxyURL, err := url.Parse(p.config.Proxy)
@@ -741,6 +767,7 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 	}()
 
 	abort := func(err error) startResult {
+		p.takeAttach()
 		if adoptedStart || p.detachAbort.Load() {
 			// The container behind the `docker wait` client (or the upstream
 			// behind a detached start) is not this start's to stop: on an
@@ -756,7 +783,9 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 					// name, so the next native start would fail with
 					// "container name already in use" until it is removed.
 					// Name the recovery explicitly.
-					p.proxyLogger.Warnf("<%s> attach to container %q failed but the container was left running and still owns the name %q; if it should not keep running, remove it with %q rm -f %q", p.id, attachTarget, adoption.Ref, adoption.Binary, adoption.Ref)
+					p.proxyLogger.Warnf("<%s> attach to container %q failed but the container was left running and "+
+						"still owns the name %q; if it should not keep running, remove it with %q rm -f %q",
+						p.id, attachTarget, adoption.Ref, adoption.Binary, adoption.Ref)
 				}
 			}
 			p.killProcessNoStop(cmd, cmdCancel, cmdDone, detachGraceTimeout)
@@ -767,6 +796,7 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 	}
 	prematureExit := func() startResult {
 		cmdCancel()
+		p.takeAttach()
 		return startResult{err: fmt.Errorf("upstream command exited prematurely")}
 	}
 
@@ -1104,15 +1134,6 @@ type Adoption struct {
 	// different container that later reuses the name cannot be attached by
 	// mistake. When empty, Ref is used instead.
 	ContainerID string
-	// NeedsStart reports whether the container was not running at plan
-	// time (state "exited" or "created" — e.g. after a host reboot, where
-	// the daemon leaves a previously-running container "exited"). The
-	// attach pre-starts the container before waiting on it either way —
-	// `docker start` is a no-op success on an already-running container
-	// and restarts one that died between plan and attach — so this field
-	// records the plan-time state (for logs and diagnostics) rather than
-	// changing attach behavior.
-	NeedsStart bool
 }
 
 // AdoptContainer arms a one-shot attach start: the first start of this
@@ -1130,6 +1151,82 @@ func (p *ProcessCommand) AdoptContainer(a Adoption) {
 	defer p.adoptMu.Unlock()
 	p.adoptArmed = true
 	p.adopt = a
+}
+
+// attachInfo records the container behind an attach start so the run loop
+// can check for the dead-container name collision when the `<binary> wait`
+// client exits on its own.
+type attachInfo struct {
+	binary string // docker or podman binary that owns the container
+	target string // container ID (preferred) or name reference
+	ref    string // the --name/--cidfile reference, used in logs
+}
+
+// setAttach records the container behind the attach start whose client
+// just started.
+func (p *ProcessCommand) setAttach(a attachInfo) {
+	p.attachMu.Lock()
+	p.attach = a
+	p.attachMu.Unlock()
+}
+
+// takeAttach returns and clears the attach info for the current tracked
+// process; it is the zero value when the tracked process is not an attach
+// start.
+func (p *ProcessCommand) takeAttach() attachInfo {
+	p.attachMu.Lock()
+	a := p.attach
+	p.attach = attachInfo{}
+	p.attachMu.Unlock()
+	return a
+}
+
+// attachInspectTimeout bounds the status probe in
+// checkAttachNameCollision; a wedged daemon must not stall the run loop
+// for long.
+const attachInspectTimeout = 2 * time.Second
+
+// checkAttachNameCollision runs when the tracked process of an attach
+// start — the `<binary> wait <target>` client — has exited on its own:
+// the container it tracked stopped with it, but a non-`--rm` container
+// still exists and keeps owning its name, so the next normal start (a
+// fresh `<binary> run --name <ref>`) fails with "container name already
+// in use" until the container is removed by hand. Probe the container's
+// status and warn with the exact recovery command when it exists but is
+// no longer running. llama-swap never removes the container itself — the
+// operator may want to inspect it — detection plus an actionable log
+// only.
+func (p *ProcessCommand) checkAttachNameCollision(a attachInfo) {
+	if a.target == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), attachInspectTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, a.binary, "inspect", "--format", "{{.State.Status}}", a.target)
+	out, err := cmd.Output()
+	if err != nil {
+		// "No such object" (docker) or "No such container" (older docker,
+		// podman): the container is gone, so its name is freed and the
+		// next normal start is clean. Any other failure (daemon down,
+		// timeout) is not proof of a collision — stay quiet rather than
+		// claim one.
+		stderr := ""
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			stderr = string(exitErr.Stderr)
+		}
+		if strings.Contains(stderr, "No such object") || strings.Contains(stderr, "No such container") {
+			p.proxyLogger.Debugf("<%s> adopted container %q no longer exists; its name is freed", p.id, a.ref)
+		} else {
+			p.proxyLogger.Debugf("<%s> could not check status of adopted container %q after attach exit: %v", p.id, a.ref, err)
+		}
+		return
+	}
+	if status := strings.TrimSpace(string(out)); status != "running" {
+		p.proxyLogger.Warnf("<%s> adopted container %q is %s but still owns its name %q; the next normal start "+
+			"will fail with \"container name already in use\" until it is removed with %q rm %q",
+			p.id, a.ref, status, a.ref, a.binary, a.ref)
+	}
 }
 
 // Detach kills the tracked child process without running CmdStop and
