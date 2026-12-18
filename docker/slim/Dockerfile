@@ -13,6 +13,13 @@
 #     -v /var/run/docker.sock:/var/run/docker.sock \
 #     -v /path/to/models:/models \
 #     llama-swap:slim
+#
+# SECURITY NOTE: The container runs as root by design - it must talk to the
+# mounted docker socket to orchestrate sidecars. Mounting
+# /var/run/docker.sock grants whoever controls this container full control
+# of the host's Docker daemon and therefore the host itself. Treat the
+# image + socket mount as host-privileged: keep the image pinned/verified
+# and expose only the ports you need.
 # =============================================================================
 
 # ---------------------------------------------------------------------------
