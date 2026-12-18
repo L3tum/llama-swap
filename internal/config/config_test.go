@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mostlygeek/llama-swap/internal/dockerutil"
+	"github.com/mostlygeek/llama-swap/internal/cmdutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2302,12 +2302,12 @@ models:
 	})
 }
 
-// TestConfig_SanitizeCommandDelegatesToDockerUtil pins the deduplication:
-// config.SanitizeCommand must produce exactly what dockerutil.SplitCommand
+// TestConfig_SanitizeCommandDelegatesToCmdUtil pins the deduplication:
+// config.SanitizeCommand must produce exactly what cmdutil.SplitCommand
 // produces, for the corpus of commands the loader historically accepted.
 // If the two ever diverge, adoption matching and actual execution would
 // tokenize the same cmd differently.
-func TestConfig_SanitizeCommandDelegatesToDockerUtil(t *testing.T) {
+func TestConfig_SanitizeCommandDelegatesToCmdUtil(t *testing.T) {
 	cases := []string{
 		"docker run --name m1 image",
 		"docker run --name m1 \\\n  image",
@@ -2317,7 +2317,7 @@ func TestConfig_SanitizeCommandDelegatesToDockerUtil(t *testing.T) {
 	}
 	for _, cmd := range cases {
 		want, errWant := SanitizeCommand(cmd)
-		got, errGot := dockerutil.SplitCommand(cmd)
+		got, errGot := cmdutil.SplitCommand(cmd)
 		if (errWant == nil) != (errGot == nil) {
 			t.Errorf("%q: SanitizeCommand error %v, SplitCommand error %v", cmd, errWant, errGot)
 			continue

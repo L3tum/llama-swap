@@ -11,12 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/billziss-gh/golib/shlex"
+	"github.com/mostlygeek/llama-swap/internal/cmdutil"
 )
 
 // RunSpec is the container-relevant part of a `docker run` (or `podman run`)
@@ -68,7 +67,7 @@ type Container struct {
 // and returns the container-relevant parts of it. It returns an error when
 // cmd is not such a command (wrong binary, wrong subcommand, or no image).
 func ParseRun(cmd string) (*RunSpec, error) {
-	args, err := SplitCommand(cmd)
+	args, err := cmdutil.SplitCommand(cmd)
 	if err != nil {
 		return nil, err
 	}
@@ -347,39 +346,6 @@ func parsePublish(spec string) (containerPort, hostPort, proto string) {
 		hostPort, containerPort = parts[1], parts[2]
 	}
 	return containerPort, hostPort, proto
-}
-
-// SplitCommand cleans a possibly multi-line command (comment lines and
-// trailing-backslash continuations) and splits it into arguments using
-// shell quoting rules. It is the single source of truth for command
-// splitting: config.SanitizeCommand delegates here, so the command that
-// adoption matches against and the command that actually executes are
-// always preprocessed identically.
-func SplitCommand(cmdStr string) ([]string, error) {
-	var cleanedLines []string
-	for _, line := range strings.Split(cmdStr, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if strings.HasSuffix(trimmed, "\\") {
-			cleanedLines = append(cleanedLines, strings.TrimSuffix(trimmed, "\\")+" ")
-		} else {
-			cleanedLines = append(cleanedLines, line)
-		}
-	}
-	cmdStr = strings.Join(cleanedLines, "\n")
-
-	var args []string
-	if runtime.GOOS == "windows" {
-		args = shlex.Windows.Split(cmdStr)
-	} else {
-		args = shlex.Posix.Split(cmdStr)
-	}
-	if len(args) == 0 {
-		return nil, fmt.Errorf("empty command")
-	}
-	return args, nil
 }
 
 // runOptionTakesValue reports whether a `docker run` option consumes the

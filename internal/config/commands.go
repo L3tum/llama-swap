@@ -3,15 +3,15 @@ package config
 import (
 	"strings"
 
-	"github.com/mostlygeek/llama-swap/internal/dockerutil"
+	"github.com/mostlygeek/llama-swap/internal/cmdutil"
 )
 
 // SanitizeCommand cleans a possibly multi-line command and splits it into
-// arguments. It delegates to dockerutil.SplitCommand so that command
+// arguments. It delegates to cmdutil.SplitCommand so that command
 // preprocessing has exactly one implementation — adoption matching and
 // actual execution must never see different tokenizations of the same cmd.
 func SanitizeCommand(cmdStr string) ([]string, error) {
-	return dockerutil.SplitCommand(cmdStr)
+	return cmdutil.SplitCommand(cmdStr)
 }
 
 func StripComments(cmdStr string) string {
