@@ -10,9 +10,13 @@ updated: 2026-11-03
 # Observability, storage and Activity
 
 Use the Activity view for recent request timing and model events, logs for
-process and proxy failures, and metrics for trends. `metricsMaxInMemory` and
-`captureBuffer` bound retained in-memory data; increase them only when the
-memory cost is acceptable.
+process and proxy failures, and metrics for trends. `metricsMaxInMemory`
+caps how many activity rows are retained in both the in-memory buffer and
+the file-backed activity store (`store.path`): on every insert, rows beyond
+the cap are deleted, from the SQLite file when one is configured and from
+memory otherwise; `metricsMaxInMemory: 0` disables pruning. `captureBuffer`
+bounds retained captures; increase them only when the memory or disk cost
+is acceptable.
 
 ```yaml
 logLevel: debug
@@ -75,6 +79,11 @@ Captures live in their own file so large blobs do not slow down the activity
 log. Each activity row records the ID of its capture, such as
 `26103120-a7Kq`: the UTC hour (yymmddhh) and four random characters. A row
 whose capture was pruned shows no capture.
+
+Upgrade note: if you run a file-backed store (`store.path` set), this version
+makes `metricsMaxInMemory` apply to the SQLite file as well. The first insert
+after upgrade deletes historical rows beyond the cap, so raise
+`metricsMaxInMemory` before upgrading if you need to keep more history.
 
 `captureBuffer` limits both in-memory and on-disk captures by their
 compressed size. When a new capture pushes the total over the limit, the
