@@ -48,7 +48,7 @@
   let disabled = $state(false);
   // monitors paused until a model loads (unless disableIdlePause)
   let waitingForModel = $state<string[]>([]);
-  // fork extension: latest per-process GPU VRAM snapshot
+  // latest per-process GPU VRAM snapshot (from the perf process-stats collector)
   let gpuProcData = $state<GpuProcStat[]>([]);
   let paused = $state(false);
   // server clock minus browser clock, so the window ends at the server's now

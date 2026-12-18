@@ -752,3 +752,75 @@ func TestMetricsMonitor_NoCaptureHeaderFlag(t *testing.T) {
 		t.Error("full access must not include skipCapture")
 	}
 }
+
+// TestServer_ApproximateSpeed covers the rate backfill for upstreams that
+// report token counts but no rates: the rates are derived from the response
+// duration and SpeedApprox flags the row so the UI can mark it as an
+// approximation. Reported values are never overridden.
+func TestServer_ApproximateSpeed(t *testing.T) {
+	tests := []struct {
+		name       string
+		tokens     TokenMetrics
+		durationMs int
+		wantPrompt float64
+		wantTokens float64
+		wantApprox bool
+	}{
+		{
+			name:       "zero duration is left alone",
+			tokens:     TokenMetrics{InputTokens: 100, OutputTokens: 50, PromptPerSecond: -1, TokensPerSecond: -1},
+			durationMs: 0,
+			wantPrompt: -1, wantTokens: -1,
+		},
+		{
+			name:       "negative duration is left alone",
+			tokens:     TokenMetrics{InputTokens: 100, OutputTokens: 50, PromptPerSecond: -1, TokensPerSecond: -1},
+			durationMs: -5,
+			wantPrompt: -1, wantTokens: -1,
+		},
+		{
+			name:       "reported decode rate is never overridden",
+			tokens:     TokenMetrics{InputTokens: 100, OutputTokens: 50, PromptPerSecond: -1, TokensPerSecond: 25},
+			durationMs: 2000,
+			wantPrompt: -1, wantTokens: 25,
+		},
+		{
+			name:       "no input tokens leaves nothing to derive",
+			tokens:     TokenMetrics{InputTokens: 0, OutputTokens: 50, PromptPerSecond: -1, TokensPerSecond: -1},
+			durationMs: 2000,
+			wantPrompt: -1, wantTokens: -1,
+		},
+		{
+			name:       "unknown prompt and decode rates are derived from the duration",
+			tokens:     TokenMetrics{InputTokens: 100, OutputTokens: 50, PromptPerSecond: -1, TokensPerSecond: -1},
+			durationMs: 2000,
+			wantPrompt: 50, wantTokens: 25, wantApprox: true,
+		},
+		{
+			name:       "aborted request without output only fills the prompt rate",
+			tokens:     TokenMetrics{InputTokens: 100, OutputTokens: 0, PromptPerSecond: -1, TokensPerSecond: -1},
+			durationMs: 2000,
+			wantPrompt: 50, wantTokens: -1, wantApprox: true,
+		},
+		{
+			name:       "reported prompt rate keeps its value while the decode rate is derived",
+			tokens:     TokenMetrics{InputTokens: 100, OutputTokens: 50, PromptPerSecond: 800, TokensPerSecond: -1},
+			durationMs: 2000,
+			wantPrompt: 800, wantTokens: 25, wantApprox: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			approximateSpeed(&tt.tokens, tt.durationMs)
+			if got := tt.tokens.PromptPerSecond; got != tt.wantPrompt {
+				t.Errorf("PromptPerSecond = %v, want %v", got, tt.wantPrompt)
+			}
+			if got := tt.tokens.TokensPerSecond; got != tt.wantTokens {
+				t.Errorf("TokensPerSecond = %v, want %v", got, tt.wantTokens)
+			}
+			if tt.tokens.SpeedApprox != tt.wantApprox {
+				t.Errorf("SpeedApprox = %v, want %v", tt.tokens.SpeedApprox, tt.wantApprox)
+			}
+		})
+	}
+}

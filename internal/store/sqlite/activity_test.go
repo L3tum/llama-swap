@@ -306,3 +306,83 @@ func TestActivity_RecordedModelsMatchesFullScan(t *testing.T) {
 		t.Fatalf("full scan found %v, want 6 models", want)
 	}
 }
+
+// TestStore_ActivityIdentityRoundTrip checks that non-zero remote_ip,
+// user_agent and speed_approx survive the INSERT/SELECT round trip. The
+// other activity tests only round-trip the zero values, so a regression
+// that dropped one of the columns from either statement would not have
+// been caught.
+func TestStore_ActivityIdentityRoundTrip(t *testing.T) {
+	st, err := New("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	withIdentity := store.ActivityLogEntry{
+		Timestamp:       time.Unix(100, 0),
+		Src:             "ip:10.1.2.3",
+		RemoteIP:        "10.1.2.3",
+		UserAgent:       "TestAgent/1.0",
+		Model:           "m",
+		ReqPath:         "/v1/chat/completions",
+		RespContentType: "application/json",
+		RespStatusCode:  200,
+		Task:            "chat",
+		Route:           "local",
+		DurationMs:      2000,
+		Tokens: store.TokenMetrics{
+			InputTokens:     100,
+			OutputTokens:    50,
+			PromptPerSecond: 50,
+			TokensPerSecond: 25,
+			SpeedApprox:     true,
+		},
+	}
+	zeroIdentity := store.ActivityLogEntry{
+		Timestamp:  time.Unix(101, 0),
+		Model:      "m",
+		ReqPath:    "/v1/chat/completions",
+		Task:       "chat",
+		DurationMs: 2000,
+		Tokens:     store.TokenMetrics{InputTokens: 100, OutputTokens: 50},
+	}
+	for _, entry := range []store.ActivityLogEntry{withIdentity, zeroIdentity} {
+		if _, err := st.Activity().Insert(ctx, entry); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+	}
+
+	page, err := st.Activity().List(ctx, store.ActivityQuery{Limit: 10, Page: 1, Sort: "id", Order: "asc"})
+	if err != nil || len(page.Data) != 2 {
+		t.Fatalf("list = %+v, %v", page, err)
+	}
+
+	got := page.Data[0]
+	if got.RemoteIP != "10.1.2.3" {
+		t.Errorf("remote_ip = %q, want 10.1.2.3", got.RemoteIP)
+	}
+	if got.UserAgent != "TestAgent/1.0" {
+		t.Errorf("user_agent = %q, want TestAgent/1.0", got.UserAgent)
+	}
+	if !got.Tokens.SpeedApprox {
+		t.Error("speed_approx = false, want true")
+	}
+	// The fields riding the same statements are worth checking too.
+	if got.Src != "ip:10.1.2.3" || got.Model != "m" || got.RespContentType != "application/json" ||
+		got.RespStatusCode != 200 || got.Task != "chat" || got.Route != "local" || got.DurationMs != 2000 {
+		t.Errorf("identity row = %+v", got)
+	}
+	if got.Tokens.InputTokens != 100 || got.Tokens.OutputTokens != 50 ||
+		got.Tokens.PromptPerSecond != 50 || got.Tokens.TokensPerSecond != 25 {
+		t.Errorf("identity row tokens = %+v", got.Tokens)
+	}
+
+	// The zero-value row must stay zero: a column swap between the two
+	// rows would surface here as well.
+	zero := page.Data[1]
+	if zero.RemoteIP != "" || zero.UserAgent != "" || zero.Tokens.SpeedApprox {
+		t.Errorf("zero row identity = %q %q %v, want all zero", zero.RemoteIP, zero.UserAgent, zero.Tokens.SpeedApprox)
+	}
+}

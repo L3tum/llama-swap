@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/hw"
 	"github.com/mostlygeek/llama-swap/internal/process"
 	"github.com/mostlygeek/llama-swap/internal/store"
@@ -896,5 +897,58 @@ func TestServer_ModelStatus_Locked(t *testing.T) {
 	peer, ok := byID[config.PeerModelFQN("remote", "remote-model")]
 	if !ok || peer.Locked {
 		t.Errorf("peer entry=%+v, want present and not locked", peer)
+	}
+}
+
+// TestServer_APIEvents_LoadLockBroadcast covers the loadLock message's
+// broadcast path: a LoadChangedEvent emitted while a client is connected
+// must reach the stream, not only be part of the initial payload.
+func TestServer_APIEvents_LoadLockBroadcast(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/api/events", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		s.ServeHTTP(w, req)
+		close(done)
+	}()
+
+	countLoadLock := func() int { return strings.Count(w.Body.String(), `"type":"loadLock"`) }
+
+	// Wait until the initial payload is on the wire. It is queued only
+	// after the handler subscribed to the event bus, so once it arrived
+	// the broadcast below has a live listener.
+	deadline := time.Now().Add(2 * time.Second)
+	for countLoadLock() < 1 {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("initial payload never arrived; body=%q", w.Body.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	event.Emit(swaputil.LoadChangedEvent{})
+
+	deadline = time.Now().Add(2 * time.Second)
+	for countLoadLock() < 2 {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("loadLock broadcast never arrived; body=%q", w.Body.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not return after context cancel")
+	}
+
+	if n := countLoadLock(); n < 2 {
+		t.Errorf("saw %d loadLock messages, want at least 2 (initial + broadcast)", n)
 	}
 }
