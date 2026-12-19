@@ -56,6 +56,9 @@ export interface Model {
   // effective load-lock state (global lock or this model's own lock); only
   // set for local models while the lock is engaged
   locked?: boolean;
+  // the model sets adopt: true, so llama-swap attaches to the container its
+  // cmd starts instead of running the cmd again
+  adopt?: boolean;
 }
 
 export interface Profile {

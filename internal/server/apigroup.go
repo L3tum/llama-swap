@@ -58,6 +58,10 @@ type apiModel struct {
 	// model's own lock). Only meaningful for local models; peers never load
 	// and are appended with it false.
 	Locked bool `json:"locked,omitempty"`
+	// Adopt reports that the model's config sets adopt: true, so llama-swap
+	// attaches to the container its cmd starts instead of running the cmd
+	// again. It is the configured intent, not whether an attach succeeded now.
+	Adopt bool `json:"adopt,omitempty"`
 }
 
 type apiModalities struct {
@@ -194,6 +198,7 @@ func (s *Server) modelStatus() []apiModel {
 			LoadingProgress: loading.Progress,
 			LoadingMessage:  loading.Message,
 			Locked:          s.local.LoadBlocked(id),
+			Adopt:           mc.Adopt,
 		}
 		if _, ok := running[id]; ok {
 			if p := s.local.GetProcess(id); p != nil {

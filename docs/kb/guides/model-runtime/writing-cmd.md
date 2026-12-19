@@ -193,6 +193,10 @@ models:
     adopt: true
 ```
 
+Models that set the flag carry an **adopt** badge on the models dashboard and
+the model page. It reports the configured intent — it does not say whether an
+attach succeeded on this startup.
+
 Set `cmdStop: docker stop ${MODEL_ID}` (or run with `--rm`) so an unload or
 a reload that changes the container's identity actually stops the container:
 without it, llama-swap only kills the `docker` client process, and the

@@ -12,6 +12,7 @@
   import ActivityView from "../components/ActivityView.svelte";
   import ModelLogsTab from "../components/model/ModelLogsTab.svelte";
   import ModelDetailsTab from "../components/model/ModelDetailsTab.svelte";
+  import Tag from "../components/Tag.svelte";
   import { modelServerPath } from "../lib/modelUtils";
   import { formatAbsoluteTime, formatUptime, formatVram } from "../lib/format";
 
@@ -85,6 +86,12 @@
                 <span class="text-xs" title={readySince ? `Ready since ${formatAbsoluteTime(readySince)}` : undefined}>
                   up {uptime}
                 </span>
+              {/if}
+              {#if model.adopt}
+                <Tag
+                  class="text-[0.625rem] uppercase"
+                  title="adopt: true — attaches to the container this model's cmd starts instead of running the cmd again"
+                >adopt</Tag>
               {/if}
             </div>
           </div>

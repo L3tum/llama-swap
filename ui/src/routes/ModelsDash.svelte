@@ -275,6 +275,12 @@
     {#if model.unlisted}
       <Tag class="px-1.5 text-[0.625rem] uppercase">unlisted</Tag>
     {/if}
+    {#if model.adopt}
+      <Tag
+        class="px-1.5 text-[0.625rem] uppercase"
+        title="adopt: true — attaches to the container this model's cmd starts instead of running the cmd again"
+      >adopt</Tag>
+    {/if}
     {#if !model.peerID}
       <a
         href={modelServerPath(model.id)}

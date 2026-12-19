@@ -87,17 +87,18 @@ func TestServer_ShutdownWithDetach_DetachesNamedModels(t *testing.T) {
 }
 
 // fakeDockerScript writes a `docker` script into dir that records every
-// invocation (one argv line) to dir/docker.argv, answers
-// `inspect --format json <ref>` with the canned JSON for refs present in
-// containers (failing with docker's "No such container" message otherwise),
-// answers `start <ref>` with success (like docker's no-op-on-running
-// semantics), and emulates `docker wait <ref>` by staying alive until
-// SIGTERM.
+// invocation (one argv line) to dir/docker.argv, answers `inspect <ref>` with
+// the canned JSON for refs present in containers (failing with docker's "No
+// such container" message otherwise), answers `start <ref>` with success (like
+// docker's no-op-on-running semantics), and emulates `docker wait <ref>` by
+// staying alive until SIGTERM. The ref is $2 because dockerutil.Inspect passes
+// no --format; the status probe in container_name.go uses a template and takes
+// it as $4.
 func fakeDockerScript(t *testing.T, dir string, containers map[string]string) {
 	t.Helper()
 	var cases strings.Builder
 	for ref, json := range containers {
-		fmt.Fprintf(&cases, "if [ \"$1\" = \"inspect\" ] && [ \"$4\" = %q ]; then printf %%s %q; exit 0; fi\n", ref, json)
+		fmt.Fprintf(&cases, "if [ \"$1\" = \"inspect\" ] && [ \"$2\" = %q ]; then printf %%s %q; exit 0; fi\n", ref, json)
 	}
 	script := fmt.Sprintf(`#!/bin/sh
 echo "$@" >> %q
@@ -108,7 +109,7 @@ if [ "$1" = "wait" ]; then
 	trap 'exit 0' TERM
 	while :; do sleep 0.2; done
 fi
-%secho "Error: No such container: $4" >&2
+%secho "Error: No such container: $2" >&2
 exit 1
 `, filepath.Join(dir, "docker.argv"), cases.String())
 	bin := filepath.Join(dir, "docker")
@@ -559,5 +560,37 @@ func TestServer_NewAppliesAdoptionSkipsEagerAttachWhenPaused(t *testing.T) {
 	}
 	if !strings.Contains(string(got), "wait abc123") {
 		t.Errorf("docker wait on the container ID never ran: %q", string(got))
+	}
+}
+
+// TestAPI_ModelStatusReportsAdopt covers the UI indicator: the dashboard
+// renders the modelStatus payload pushed over /api/events, so the configured
+// adopt flag has to ride on it. Peers have no cmd to adopt with and must never
+// be reported as adopting.
+func TestAPI_ModelStatusReportsAdopt(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+	s.cfg = config.Config{Models: map[string]config.ModelConfig{
+		"adopted": {
+			Cmd:   "docker run --rm --name adopted -p 5800:8080 img",
+			Proxy: "http://localhost:9001",
+			Adopt: true,
+		},
+		"plain": {Cmd: "docker run --rm --name plain img", Proxy: "http://localhost:9002"},
+	}}
+
+	status := s.modelStatus()
+	if len(status) != 2 {
+		t.Fatalf("modelStatus returned %d models, want 2", len(status))
+	}
+
+	byID := map[string]apiModel{}
+	for _, m := range status {
+		byID[m.Id] = m
+	}
+	if !byID["adopted"].Adopt {
+		t.Errorf("adopted model reported Adopt = false")
+	}
+	if byID["plain"].Adopt {
+		t.Errorf("plain model reported Adopt = true")
 	}
 }
