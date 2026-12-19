@@ -405,7 +405,11 @@ func validateAdoption(modelID string, m ModelConfig) error {
 		return fmt.Errorf("model %s: adopt: true requires cmd to be a docker run or podman run command: %w", modelID, err)
 	}
 	if spec.Name == "" && spec.CIDFile == "" {
-		return fmt.Errorf("model %s: adopt: true requires cmd to set --name or --cidfile", modelID)
+		// Naming the parsed image makes a mis-read option obvious: anything
+		// after the image is the container's command, so a --name that lands
+		// there reads as "no --name at all". docker ignores options placed
+		// after the image, so that shape is a config error either way.
+		return fmt.Errorf("model %s: adopt: true requires cmd to set --name or --cidfile (docker options must come before the image; cmd parsed as image %q)", modelID, spec.Image)
 	}
 	return nil
 }

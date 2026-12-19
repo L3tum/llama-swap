@@ -202,7 +202,13 @@ What goes wrong:
 
 - **The config fails to load** when `adopt: true` but `cmd` is not a
   `docker run` / `podman run` command, or has neither `--name` nor
-  `--cidfile`. Fix the `cmd`, not the flag.
+  `--cidfile`. Fix the `cmd`, not the flag. The error names the token it
+  read as the image: docker takes options only *before* the image, so
+  anything after it is the container's command and a `--name` placed there
+  is invisible. The same misread happens when a value-taking option is
+  spelled with its value in a form the parser could not follow — prefer
+  `--name=m1`-style spacing and keep `--net host`, `--pod mypod` and friends
+  ahead of the image.
 - **No matching running container?** The model simply starts normally with
   `cmd`. Adoption declines are logged with the reason
   ("adoption declined: ..."); they never block startup.

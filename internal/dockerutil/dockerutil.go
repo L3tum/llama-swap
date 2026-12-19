@@ -194,9 +194,19 @@ func ParseRun(cmd string) (*RunSpec, error) {
 				return nil, err
 			}
 		default:
-			// Unknown option: skip its value (if any) so the image is
-			// still found at the first non-option argument.
-			if runOptionTakesValue(opt) && !hasValue {
+			// An option this parser does not know. Only the CLI's own flag table
+			// knows whether it takes a value, and we cannot see it, so anything
+			// in neither table is assumed to. The asymmetry is deliberate: a
+			// value that is not consumed gets read as the image, which silently
+			// drops --name and every option after it, while a token consumed for
+			// a boolean costs the image and fails the parse loudly.
+			switch {
+			case hasValue:
+			case runOptionTakesValue(opt):
+				if i+1 < len(args) {
+					i++
+				}
+			case !runOptionIsBoolean(opt) && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-"):
 				i++
 			}
 		}
@@ -229,13 +239,18 @@ func (s *RunSpec) ContainerRef() (string, error) {
 }
 
 // Inspect fetches the state of the named container by running
-// `<binary> inspect --format json <ref>`. It fails when the container does
-// not exist, the binary is missing, or the daemon is unreachable.
+// `<binary> inspect <ref>`. It fails when the container does not exist, the
+// binary is missing, or the daemon is unreachable.
+//
+// No --format is passed on purpose: the default output is a JSON array in
+// docker and podman alike, whereas `--format json` is a template alias docker
+// only added in CLI 23.0. Older docker renders that option as the literal
+// word "json", which would fail to parse and read as "container not found".
 func Inspect(ctx context.Context, binary, ref string) (*Container, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, binary, "inspect", "--format", "json", ref)
+	cmd := exec.CommandContext(ctx, binary, "inspect", ref)
 	out, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -348,6 +363,35 @@ func parsePublish(spec string) (containerPort, hostPort, proto string) {
 	return containerPort, hostPort, proto
 }
 
+// runOptionIsBoolean reports whether a `docker run` option is documented as
+// taking no value. Options in neither table are assumed to take one, so this
+// list only needs the booleans whose spelling both CLIs already settled.
+func runOptionIsBoolean(opt string) bool {
+	switch opt {
+	case "-d", "--detach",
+		"--disable-content-trust",
+		"-i", "--interactive",
+		"--init", "--no-cgroups", "--no-healthcheck", "--no-hostname",
+		"--oom-kill-disable", "--privileged",
+		"-P", "--publish-all",
+		"-q", "--quiet",
+		"--read-only", "--rm", "--replace", "--rootfs",
+		"--sig-proxy", "--tls-verify",
+		"-t", "--tty", "--use-api-socket":
+		return true
+	}
+	// Combined short booleans (-it, -dt) are as valid as their singles.
+	if len(opt) > 2 && opt[0] == '-' && opt[1] != '-' {
+		for _, c := range opt[1:] {
+			if !strings.ContainsRune("ditPq", c) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // runOptionTakesValue reports whether a `docker run` option consumes the
 // following argument as its value (in the two-argument form).
 func runOptionTakesValue(opt string) bool {
@@ -358,8 +402,10 @@ func runOptionTakesValue(opt string) bool {
 		"--blkio-weight",
 		"--blkio-weight-device",
 		"--cap-add", "--cap-drop",
-		"--cgroup-parent",
+		"--cgroup-parent", "--cgroupns", "--cidfile",
+		"--conmon-pidfile",
 		"--cpu-period", "--cpu-quota", "--cpu-rt-period", "--cpu-rt-runtime", "--cpu-shares", "-c", "--cpus", "--cpuset-cpus", "--cpuset-mems",
+		"--detach-keys",
 		"--device", "--device-cgroup-rule", "--device-read-bps", "--device-read-iops", "--device-write-bps", "--device-write-iops",
 		"--dns", "--dns-option", "--dns-search",
 		"--domainname",
@@ -368,6 +414,7 @@ func runOptionTakesValue(opt string) bool {
 		"--expose",
 		"--gpus",
 		"--group-add",
+		"--hosts-dir",
 		"-h", "--hostname",
 		"--health-cmd", "--health-interval", "--health-retries", "--health-start-interval", "--health-start-period", "--health-timeout",
 		"--ip", "--ip6", "--ipc",
@@ -379,18 +426,20 @@ func runOptionTakesValue(opt string) bool {
 		"-m", "--memory", "--memory-reservation", "--memory-swap", "--memory-swappiness",
 		"--mount",
 		"--name",
-		"--network", "--network-alias",
+		"--net", "--network", "--network-alias",
 		"--oom-score-adj",
 		"--pid",
 		"--pids-limit",
 		"--platform",
+		"--pod", "--pod-id-file",
 		"-p", "--publish",
 		"--pull",
+		"--requires",
 		"--restart",
 		"--runtime",
 		"--security-opt", "--shm-size", "--stop-signal", "--stop-timeout", "--storage-opt", "--sysctl",
-		"--tmpfs",
-		"--ulimit", "-u", "--user", "--userns", "--uts",
+		"--tmpfs", "--umask",
+		"--ulimit", "-u", "--user", "--userns", "--userns-qa-map", "--uts",
 		"-v", "--volume", "--volume-driver", "--volumes-from",
 		"-w", "--workdir":
 		return true

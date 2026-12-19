@@ -2,6 +2,7 @@ package dockerutil
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -156,6 +157,87 @@ func TestDockerUtil_ParseRun_MultilineWithComments(t *testing.T) {
 	}
 	if !slices.Equal(spec.Cmd, []string{"--model", "/m.gguf"}) {
 		t.Errorf("Cmd = %v", spec.Cmd)
+	}
+}
+
+// TestDockerUtil_ParseRun_ValueTakingAliases covers options that consume the
+// following argument but are easy to miss: --net is a hidden docker alias of
+// --network, and --cgroupns/--detach-keys/--pod are documented value flags.
+// Reading their value as the image is not a cosmetic miss — everything after
+// the mistaken image counts as the container's command, so --name disappears
+// and adoption fails with "requires cmd to set --name or --cidfile".
+func TestDockerUtil_ParseRun_ValueTakingAliases(t *testing.T) {
+	cases := []struct {
+		cmd     string
+		wantCmd []string
+	}{
+		{`docker run --rm --net host --name m1 -p 5800:8080 img --model /m.gguf`, []string{"--model", "/m.gguf"}},
+		{`docker run --rm --cgroupns host --name m1 img`, nil},
+		{`docker run --detach-keys ctrl-z --name m1 img`, nil},
+		{`docker run --pod mypod --name m1 img`, nil},
+		{`docker run --oom-score-adj -500 --name m1 img`, nil},
+		{`podman run --pod-id-file /tmp/pod.id --name m1 img`, nil},
+		{`docker run --name m1 --network host img`, nil},
+		{`docker run --rm -it --privileged --name m1 img`, nil},
+		{`docker run --init --rm --sig-proxy=false --name=m1 img`, nil},
+		{`docker run --env SOME=1 --label a=b --user 1000:1000 --name m1 img --model /m.gguf`, []string{"--model", "/m.gguf"}},
+	}
+	for _, tc := range cases {
+		spec, err := ParseRun(tc.cmd)
+		if err != nil {
+			t.Errorf("ParseRun(%q): %v", tc.cmd, err)
+			continue
+		}
+		if spec.Name != "m1" {
+			t.Errorf("ParseRun(%q): Name = %q, want m1", tc.cmd, spec.Name)
+		}
+		if spec.Image != "img" {
+			t.Errorf("ParseRun(%q): Image = %q, want img", tc.cmd, spec.Image)
+		}
+		if !slices.Equal(spec.Cmd, tc.wantCmd) {
+			t.Errorf("ParseRun(%q): Cmd = %v, want %v", tc.cmd, spec.Cmd, tc.wantCmd)
+		}
+	}
+}
+
+// TestDockerUtil_ParseRun_NetHostKeepsPorts checks the common host-networking
+// shape: the option value must not become the image, and the port mapping must
+// still reach the spec.
+func TestDockerUtil_ParseRun_NetHostKeepsPorts(t *testing.T) {
+	spec, err := ParseRun(`docker run --rm --net host --name m1 -p 8080:8080 -e K=V img --host 0.0.0.0`)
+	if err != nil {
+		t.Fatalf("ParseRun: %v", err)
+	}
+	if spec.Image != "img" {
+		t.Errorf("Image = %q, want img", spec.Image)
+	}
+	if len(spec.Ports) != 1 || spec.Ports[0] != "8080:8080" {
+		t.Errorf("Ports = %v", spec.Ports)
+	}
+	if len(spec.Env) != 1 || spec.Env[0] != "K=V" {
+		t.Errorf("Env = %v", spec.Env)
+	}
+	if !slices.Equal(spec.Cmd, []string{"--host", "0.0.0.0"}) {
+		t.Errorf("Cmd = %v", spec.Cmd)
+	}
+}
+
+// TestDockerUtil_ParseRun_UnknownBooleanBeforeImage documents the trade-off
+// the parser makes: an option in neither table is assumed to take a value, so
+// an unknown *boolean* glued to the image loses the image. That fails the
+// parse loudly, which is the cheaper failure mode compared with silently
+// parsing an option value as the image.
+func TestDockerUtil_ParseRun_UnknownBooleanBeforeImage(t *testing.T) {
+	if _, err := ParseRun(`docker run --some-future-flag img`); err == nil {
+		t.Fatalf("ParseRun succeeded, want the loud 'has no image' error")
+	}
+	// The same unknown option followed by another option still resolves.
+	spec, err := ParseRun(`docker run --some-future-flag --name m1 img`)
+	if err != nil {
+		t.Fatalf("ParseRun: %v", err)
+	}
+	if spec.Name != "m1" || spec.Image != "img" {
+		t.Errorf("got name=%q image=%q", spec.Name, spec.Image)
 	}
 }
 
@@ -456,6 +538,36 @@ exit 1
 	t.Run("missing binary fails", func(t *testing.T) {
 		if _, err := Inspect(context.Background(), filepath.Join(dir, "nope"), "x"); err == nil {
 			t.Errorf("Inspect succeeded, want error")
+		}
+	})
+
+	t.Run("asks for the default format", func(t *testing.T) {
+		// `--format json` is a template alias docker only added in CLI 23.0;
+		// older docker renders it as the literal word "json", which fails to
+		// parse and would read as "container not found". The default output is
+		// a JSON array in docker and podman, so Inspect must pass no --format.
+		if runtime.GOOS == "windows" {
+			t.Skip("fake docker script requires POSIX sh")
+		}
+		argsFile := filepath.Join(dir, "inspect.args")
+		script := filepath.Join(dir, "docker-argv")
+		src := fmt.Sprintf(`#!/bin/sh
+echo "$@" > %q
+printf '[]'
+`, argsFile)
+		if err := os.WriteFile(script, []byte(src), 0o755); err != nil {
+			t.Fatalf("write script: %v", err)
+		}
+		// Empty result set is an error, but argv is what is under test.
+		if _, err := Inspect(context.Background(), script, "llama"); err == nil {
+			t.Errorf("Inspect with no containers succeeded, want error")
+		}
+		b, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("read argv: %v", err)
+		}
+		if got := strings.TrimSpace(string(b)); got != "inspect llama" {
+			t.Errorf("inspect argv = %q, want %q", got, "inspect llama")
 		}
 	})
 }
