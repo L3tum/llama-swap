@@ -863,3 +863,73 @@ exit 1
 		t.Errorf("collision message was not logged at warn level; log = %q", capture.String())
 	}
 }
+
+// TestProcessCommand_DetachDoesNotSignalContainer pins the signal a detach
+// uses. `docker run` defaults to --sig-proxy=true: it catches every signal it
+// can and forwards it to the container's main process, so a graceful SIGTERM
+// aimed at the client stops the container the detach exists to leave running.
+// SIGKILL cannot be caught, so it cannot be proxied. A fake client that treats
+// "I caught SIGTERM" as "the container stopped" is what real docker does.
+func TestProcessCommand_DetachDoesNotSignalContainer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signal trapping through a shell script is POSIX-only")
+	}
+	dir := t.TempDir()
+	stopped := filepath.Join(dir, "container-stopped")
+	trapped := filepath.Join(dir, "trap-installed")
+
+	// The client records a forwarded SIGTERM as the container stopping, then
+	// exits, exactly like docker's signal proxy followed by the container's
+	// default SIGTERM handler. It touches `trapped` only once the handler is
+	// installed, so the detach cannot race ahead of it and kill the shell
+	// with the default action.
+	fake := filepath.Join(dir, "docker")
+	script := fmt.Sprintf(`#!/bin/sh
+trap 'touch %q; exit 0' TERM
+touch %q
+while :; do sleep 0.1; done
+`, stopped, trapped)
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake docker: %v", err)
+	}
+
+	p := newProcessCommand(t, config.ModelConfig{
+		Cmd:           fmt.Sprintf("%s run --name m1 img", fake),
+		Proxy:         "http://127.0.0.1:1",
+		CheckEndpoint: "none",
+	})
+	runAsync(t, p)
+	waitForFile(t, trapped)
+
+	if err := p.Detach(); err != nil {
+		t.Fatalf("Detach: %v", err)
+	}
+	if state := p.State(); state != StateStopped {
+		t.Errorf("state after detach = %v, want Stopped", state)
+	}
+
+	// Detach returns only once the client is reaped, so a forwarded signal
+	// would already have landed; keep watching briefly for a late one.
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(stopped); err == nil {
+			t.Fatalf("detach signalled the client gracefully and docker would forward it to the container")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// waitForFile blocks until path exists, failing the test after 10s.
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never appeared", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

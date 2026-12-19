@@ -999,11 +999,16 @@ func (p *ProcessCommand) killProcess(cmd *exec.Cmd, cancel context.CancelFunc, c
 }
 
 // killProcessNoStop is like killProcess but never runs the model's stop
-// command: it signals the process tree directly (SIGTERM, escalating to
-// SIGKILL after timeout) and cancels the command context only after the
-// child has been reaped. Used for detach and for aborting an adoption
-// start — killing a tracked `docker run` / `docker wait` client must not
-// stop the container it was attached to.
+// command: it force-kills the process tree and cancels the command context
+// only after the child has been reaped. Used for detach and for aborting an
+// adoption start — killing a tracked `docker run` / `docker wait` client must
+// not stop the container it was attached to.
+//
+// It starts at SIGKILL and never sends SIGTERM. `docker run` defaults to
+// --sig-proxy=true and forwards every signal it catches (SIGTERM included)
+// to the container's main process, so a graceful signal here would stop the
+// very container the detach exists to leave running. SIGKILL cannot be
+// caught, so it cannot be proxied; it only ever reaches the local client.
 //
 // The wait-for-reap-then-cancel order is load-bearing: os/exec's watchCtx
 // calls cmd.Cancel — which doStart wires to sendStopSignal, i.e. the
@@ -1019,14 +1024,18 @@ func (p *ProcessCommand) killProcessNoStop(cmd *exec.Cmd, cancel context.CancelF
 		}
 		return
 	}
-	if err := terminateProcessTree(cmd); err != nil {
-		p.proxyLogger.Warnf("[%s] terminating the tracked client process failed: %v", p.id, err)
+	if err := killProcessTree(cmd); err != nil {
+		p.proxyLogger.Warnf("[%s] killing the tracked client process failed: %v", p.id, err)
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case <-cmdDone:
 	case <-timer.C:
+		// SIGKILL cannot be caught, so the only way here is a child stuck in
+		// an uninterruptible kernel call. Repeat the kill and keep waiting
+		// rather than escalate to something the container would see.
+		p.proxyLogger.Warnf("[%s] tracked client process still present after %s of SIGKILL", p.id, timeout)
 		_ = killProcessTree(cmd)
 	}
 	<-cmdDone
