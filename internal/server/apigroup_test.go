@@ -900,6 +900,36 @@ func TestServer_ModelStatus_Locked(t *testing.T) {
 	}
 }
 
+// sseRecorder is a mutex-guarded http.ResponseWriter for tests where the
+// handler goroutine streams writes while the test goroutine reads the body
+// concurrently; httptest.ResponseRecorder does not guard Body against this.
+type sseRecorder struct {
+	mu     sync.Mutex
+	header http.Header
+	body   bytes.Buffer
+}
+
+func (r *sseRecorder) Header() http.Header { return r.header }
+
+func (r *sseRecorder) Write(b []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.body.Write(b)
+}
+
+func (r *sseRecorder) WriteHeader(int) {}
+
+func (r *sseRecorder) Flush() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+}
+
+func (r *sseRecorder) content() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.body.String()
+}
+
 // TestServer_APIEvents_LoadLockBroadcast covers the loadLock message's
 // broadcast path: a LoadChangedEvent emitted while a client is connected
 // must reach the stream, not only be part of the initial payload.
@@ -908,7 +938,7 @@ func TestServer_APIEvents_LoadLockBroadcast(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodGet, "/api/events", nil).WithContext(ctx)
-	w := httptest.NewRecorder()
+	w := &sseRecorder{header: http.Header{}}
 
 	done := make(chan struct{})
 	go func() {
@@ -916,7 +946,7 @@ func TestServer_APIEvents_LoadLockBroadcast(t *testing.T) {
 		close(done)
 	}()
 
-	countLoadLock := func() int { return strings.Count(w.Body.String(), `"type":"loadLock"`) }
+	countLoadLock := func() int { return strings.Count(w.content(), `"type":"loadLock"`) }
 
 	// Wait until the initial payload is on the wire. It is queued only
 	// after the handler subscribed to the event bus, so once it arrived
@@ -925,7 +955,7 @@ func TestServer_APIEvents_LoadLockBroadcast(t *testing.T) {
 	for countLoadLock() < 1 {
 		if time.Now().After(deadline) {
 			cancel()
-			t.Fatalf("initial payload never arrived; body=%q", w.Body.String())
+			t.Fatalf("initial payload never arrived; body=%q", w.content())
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -936,7 +966,7 @@ func TestServer_APIEvents_LoadLockBroadcast(t *testing.T) {
 	for countLoadLock() < 2 {
 		if time.Now().After(deadline) {
 			cancel()
-			t.Fatalf("loadLock broadcast never arrived; body=%q", w.Body.String())
+			t.Fatalf("loadLock broadcast never arrived; body=%q", w.content())
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
