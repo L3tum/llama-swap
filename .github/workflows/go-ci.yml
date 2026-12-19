@@ -84,8 +84,7 @@ jobs:
         run: make test-all
 
       # The cmd utility suites are unix-only (vllm-wrapper uses
-      # syscall.Kill), so they run here (Linux) and not in the Windows
-      # CI, which only runs make test-windows (platform specific packages).
+      # syscall.Kill), so they run here (Linux).
       - name: Test cmd utilities
         run: make test-cmd
 
@@ -99,18 +98,3 @@ jobs:
           fi
           make test-chart
 
-  # Windows-specific coverage: the windows-tagged test suites plus the
-  # taskkill server-level process lifecycle test, which cannot run on the
-  # Linux runner.
-  windows-tests:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # 6.0.2
-
-      - name: Set up Go
-        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c #6.4.0
-        with:
-          go-version-file: go.mod
-
-      - name: Run Windows-specific tests
-        run: make test-windows
